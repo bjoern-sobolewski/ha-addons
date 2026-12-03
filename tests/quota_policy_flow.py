@@ -79,7 +79,7 @@ def verify_quota_policy(api, private, keeper, gateway, auth, admin, password, vi
         items = read()
         a = next(item for item in items if any(abs((w['remaining_percent'] or 0) - 77) < .01 for w in item['windows']))
         window = next(w for w in a['windows'] if abs((w['remaining_percent'] or 0) - 77) < .01)
-        payload = {'auth_index': a['auth_index'], 'provider': a['provider'], 'thresholds': {window['id']: 77}, 'expected_thresholds': {}, 'rebalance_settings': {'rebalance_sessions': True, 'reconnect_websockets': True}, 'expected_rebalance_settings': a['rebalance_settings']}
+        payload = {'auth_index': a['auth_index'], 'provider': a['provider'], 'thresholds': {window['id']: 77}, 'expected_thresholds': {}, 'release_before_reset_minutes': {window['id']: 5}, 'expected_release_before_reset_minutes': {}, 'rebalance_settings': {'rebalance_sessions': True, 'reconnect_websockets': True}, 'expected_rebalance_settings': a['rebalance_settings']}
         stream = LiveStream(keeper + '/api/v1/live', opener=admin_session)
         try:
             before = counter()
@@ -104,6 +104,21 @@ def verify_quota_policy(api, private, keeper, gateway, auth, admin, password, vi
             # Earlier SSE assertions deliberately failed a request on b. Allow its
             # existing transient-error cooldown to expire independently of policy.
             eventually(lambda: request(api + '/v1/responses', auth, {'model': 'b/quota-test', 'input': []})[0] == 200, timeout=90)
+            # The fixture reports a reset about 60 minutes out. A 5-minute
+            # release still blocks, while a 61-minute release allows the request.
+            release = {
+                **payload,
+                'expected_thresholds': payload['thresholds'],
+                'release_before_reset_minutes': {window['id']: 61},
+                'expected_release_before_reset_minutes': payload['release_before_reset_minutes'],
+                'expected_rebalance_settings': payload['rebalance_settings'],
+            }
+            assert request(keeper + route, headers, release, admin_session, method='PUT')[0] == 200
+            released = next(item for item in read() if item['auth_index'] == a['auth_index'])
+            assert not released['excluded']
+            assert next(item for item in released['windows'] if item['id'] == window['id'])['minimum_released']
+            assert request(keeper + route, headers, release, admin_session, method='PUT')[0] == 409
+            assert request(api + '/v1/responses', auth, {'model': 'a/quota-test', 'input': []})[0] == 200
             # Existing settings persist through CPA restart; its empty observation cache fails closed.
             # Docker may reassign anonymous host ports on restart.
             api, private = restart_cpa()
@@ -111,15 +126,17 @@ def verify_quota_policy(api, private, keeper, gateway, auth, admin, password, vi
             recovered = json.loads(request(private + '/v8/management/quota/policies', admin)[1])['items']
             protected = next(item for item in recovered if item['auth_index'] == a['auth_index'])
             assert protected['thresholds'] == payload['thresholds'] and protected['excluded'] and protected['reason'] == 'quota_unknown'
+            assert protected['release_before_reset_minutes'] == release['release_before_reset_minutes']
             before = counter()
             assert request(api + '/v1/responses', auth, {'model': 'a/quota-test', 'input': []})[0] >= 400
             assert counter() == before
             assert protected['rebalance_settings'] == payload['rebalance_settings'], 'restart lost reconnect opt-in'
-            clear = {**payload, 'thresholds': {}, 'expected_thresholds': payload['thresholds'], 'rebalance_settings': {'rebalance_sessions': True, 'reconnect_websockets': False}, 'expected_rebalance_settings': payload['rebalance_settings']}
+            clear = {**release, 'thresholds': {}, 'release_before_reset_minutes': {}, 'expected_release_before_reset_minutes': release['release_before_reset_minutes'], 'rebalance_settings': {'rebalance_sessions': True, 'reconnect_websockets': False}}
             assert request(keeper + route, headers, clear, admin_session, method='PUT')[0] == 200
             assert request(api + '/v1/responses', auth, {'model': 'a/quota-test', 'input': []})[0] == 200
-            assert next(item for item in read() if item['auth_index'] == a['auth_index'])['thresholds'] == {}
-            print('PASS: Keeper per-window policy, exact boundary, SSE, conflict protection, HTTP exclusion, automatic safe WebSocket rebalance, independent accounts, restart protection and clearing without provider probes', flush=True)
+            cleared = next(item for item in read() if item['auth_index'] == a['auth_index'])
+            assert cleared['thresholds'] == cleared['release_before_reset_minutes'] == {}
+            print('PASS: Keeper per-window policy, reserve release before reset, SSE, conflict protection, HTTP admission, automatic safe WebSocket rebalance, independent accounts, restart protection and clearing', flush=True)
         finally:
             stream.close()
             request(keeper + '/api/v1/auth/logout', headers, {}, admin_session)

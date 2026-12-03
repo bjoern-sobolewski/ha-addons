@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.35
+
+- Add a management action for Keeper quota warm-ups using a bounded text request pinned to the selected Codex OAuth account.
+- Apply an optional release period to each quota routing minimum when fresh observations show a pending reset and remaining quota.
+
 ## 0.1.34
 
 - Update CLIProxyAPI to 8.0.72 and Management Center to 1.28.0, retaining account whitelists, quota policies, reconnect, voice and terminal usage receipts.

@@ -1,0 +1,1098 @@
+diff --git a/internal/api/quota.go b/internal/api/quota.go
+index e6658b2..2168f25 100644
+--- a/internal/api/quota.go
++++ b/internal/api/quota.go
+@@ -25,6 +25,9 @@ func registerQuotaRoutes(router gin.IRoutes, provider QuotaProvider) {
+ 	if autoReset, ok := provider.(quotaAutoResetProvider); ok {
+ 		registerQuotaAutoResetRoutes(router, autoReset)
+ 	}
++	if warmup, ok := provider.(quotaWarmupProvider); ok {
++		registerQuotaWarmupRoutes(router, warmup)
++	}
+ 	router.DELETE("/quota/history/:auth_index/cycles/:cycle_id", func(c *gin.Context) {
+ 		if provider == nil {
+ 			writeInternalError(c, "quota provider is not configured", nil)
+diff --git a/internal/api/quota_warmup.go b/internal/api/quota_warmup.go
+new file mode 100644
+index 0000000..6ee0fba
+--- /dev/null
++++ b/internal/api/quota_warmup.go
+@@ -0,0 +1,52 @@
++package api
++
++import (
++	"context"
++	"errors"
++	"net/http"
++
++	"cpa-usage-keeper/internal/entities"
++	"cpa-usage-keeper/internal/quota"
++
++	"github.com/gin-gonic/gin"
++)
++
++type quotaWarmupProvider interface {
++	ListQuotaWarmups(context.Context) ([]entities.QuotaWarmup, error)
++	SetQuotaWarmup(context.Context, string, int64, bool) (entities.QuotaWarmup, error)
++}
++
++func registerQuotaWarmupRoutes(router gin.IRoutes, provider quotaWarmupProvider) {
++	router.GET("/quota/warm-ups", func(c *gin.Context) {
++		states, err := provider.ListQuotaWarmups(c.Request.Context())
++		if err != nil {
++			writeInternalError(c, "quota warm-up status unavailable", err)
++			return
++		}
++		c.JSON(http.StatusOK, gin.H{"items": states})
++	})
++	router.PUT("/quota/warm-ups/:auth_index", func(c *gin.Context) {
++		var request struct {
++			Enabled  *bool  `json:"enabled" binding:"required"`
++			Revision *int64 `json:"revision" binding:"required"`
++		}
++		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
++		if err := c.ShouldBindJSON(&request); err != nil {
++			c.JSON(http.StatusBadRequest, gin.H{"error": "enabled and revision are required"})
++			return
++		}
++		state, err := provider.SetQuotaWarmup(c.Request.Context(), c.Param("auth_index"), *request.Revision, *request.Enabled)
++		switch {
++		case errors.Is(err, quota.ErrValidation), errors.Is(err, quota.ErrUnsupportedType):
++			c.JSON(http.StatusBadRequest, gin.H{"error": "warm-up requires an enabled Codex credential with a known account ID"})
++		case errors.Is(err, quota.ErrNotFound):
++			c.JSON(http.StatusNotFound, gin.H{"error": "credential not found"})
++		case errors.Is(err, quota.ErrQuotaWarmupConflict):
++			c.JSON(http.StatusConflict, gin.H{"error": "quota warm-up state changed"})
++		case err != nil:
++			writeInternalError(c, "quota warm-up could not be saved", err)
++		default:
++			c.JSON(http.StatusOK, state)
++		}
++	})
++}
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 051da11..ddaa501 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -84,6 +84,7 @@ type App struct {
+ 	QuotaAutoRefresh  QuotaRunner
+ 	QuotaTrafficSync  Runner
+ 	QuotaAutoReset    func(context.Context)
++	QuotaWarmup       func(context.Context)
+ 	BackupMaintenance *DatabaseBackupRunner
+ 	RecentUsageCache  *repository.UsageRecentEventCache
+ 	CostReadGate      *service.CostReadGate
+@@ -297,6 +298,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer,
+ 		QuotaAutoRefresh:  quotaService,
+ 		QuotaTrafficSync:  quota.NewTrafficQuotaSyncRunner(quotaService, cpaClient),
+ 		QuotaAutoReset:    quotaService.RunAutoReset,
++		QuotaWarmup:       quotaService.RunQuotaWarmup,
+ 		BackupMaintenance: backupMaintenance,
+ 		RecentUsageCache:  recentUsageCache,
+ 		CostReadGate:      costReadGate,
+@@ -564,6 +566,9 @@ func (a *App) startQuotaBackgroundTasks(ctx context.Context) {
+ 	if a.QuotaAutoReset != nil {
+ 		a.startBackgroundTask(func() { a.QuotaAutoReset(ctx) })
+ 	}
++	if a.QuotaWarmup != nil {
++		a.startBackgroundTask(func() { a.QuotaWarmup(ctx) })
++	}
+ 	if a.QuotaAutoRefresh != nil {
+ 		a.startBackgroundTask(func() {
+ 			// quota 自动刷新和手动刷新共用队列，但作为独立后台任务跟随 App 生命周期启动和停止。
+diff --git a/internal/app/startup_pipeline.go b/internal/app/startup_pipeline.go
+index ff7c8a3..fd33782 100644
+--- a/internal/app/startup_pipeline.go
++++ b/internal/app/startup_pipeline.go
+@@ -103,7 +103,7 @@ func (a *App) installReadyApp(ready *App) {
+ 	a.PluginAPIKeys = ready.PluginAPIKeys
+ 	a.Ranking, a.LocalRanking = ready.Ranking, ready.LocalRanking
+ 	a.QuotaTrafficSync = ready.QuotaTrafficSync
+-	a.QuotaAutoReset = ready.QuotaAutoReset
++	a.QuotaAutoReset, a.QuotaWarmup = ready.QuotaAutoReset, ready.QuotaWarmup
+ 	a.Maintenance = ready.Maintenance
+ 	a.MetadataSync, a.QuotaService, a.QuotaAutoRefresh = ready.MetadataSync, ready.QuotaService, ready.QuotaAutoRefresh
+ 	a.BackupMaintenance, a.RecentUsageCache = ready.BackupMaintenance, ready.RecentUsageCache
+diff --git a/internal/cpa/client.go b/internal/cpa/client.go
+index 1259c64..b7a6607 100644
+--- a/internal/cpa/client.go
++++ b/internal/cpa/client.go
+@@ -655,6 +655,20 @@ func firstNonEmptyString(values []string) string {
+ 	return ""
+ }
+ 
++func (c *Client) SendQuotaWarmup(ctx context.Context, index, accountID string) error {
++	request := map[string]string{"auth_index": index, "account_id": accountID}
++	var response struct {
++		Sent bool `json:"sent"`
++	}
++	if _, _, err := c.doManagementJSONPostRequest(ctx, "/v8/management/quota/warm-up", request, &response, "quota warm-up"); err != nil {
++		return err
++	}
++	if !response.Sent {
++		return errors.New("quota warm-up unconfirmed")
++	}
++	return nil
++}
++
+ func (c *Client) QuotaResetOptions(ctx context.Context, index string) (quotareset.Options, error) {
+ 	var out quotareset.Options
+ 	_, _, err := c.doManagementJSONRequest(ctx, "/v8/management/quota/reset-options?auth_index="+url.QueryEscape(index), &out, "reset options")
+diff --git a/internal/entities/all.go b/internal/entities/all.go
+index b198ee2..166ae09 100644
+--- a/internal/entities/all.go
++++ b/internal/entities/all.go
+@@ -25,6 +25,7 @@ func All() []any {
+ 		&AuthSession{},
+ 		&AppSetting{},
+ 		&QuotaAutoReset{},
++		&QuotaWarmup{},
+ 		// 通用额度周期必须先于百分比子表注册，确保全新数据库创建真实外键。
+ 		&QuotaCycle{},
+ 		&QuotaPercentSegment{},
+diff --git a/internal/entities/quota_warmup.go b/internal/entities/quota_warmup.go
+new file mode 100644
+index 0000000..e3a2bf2
+--- /dev/null
++++ b/internal/entities/quota_warmup.go
+@@ -0,0 +1,15 @@
++package entities
++
++// QuotaWarmup stores the schedule and last attempt for one Codex credential.
++type QuotaWarmup struct {
++	AuthIndex       string `gorm:"primaryKey;size:191" json:"auth_index"`
++	IdentityID      int64  `json:"-"`
++	AccountID       string `gorm:"size:191" json:"-"`
++	Enabled         bool   `gorm:"index:idx_quota_warmups_due,priority:1" json:"enabled"`
++	Revision        int64  `gorm:"not null" json:"revision"`
++	Status          string `gorm:"size:32" json:"status"`
++	NextCheckUnix   int64  `gorm:"index:idx_quota_warmups_due,priority:2" json:"next_check_unix,omitempty"`
++	WindowSeconds   int64  `json:"window_seconds,omitempty"`
++	AttemptHoldUnix int64  `json:"-"`
++	ProjectedReset  int64  `json:"-"`
++}
+diff --git a/internal/entities/test/entities_test.go b/internal/entities/test/entities_test.go
+index 4c9f0c2..a923cf2 100644
+--- a/internal/entities/test/entities_test.go
++++ b/internal/entities/test/entities_test.go
+@@ -37,6 +37,7 @@ func TestAllIncludesCoreModels(t *testing.T) {
+ 		&AuthSession{},
+ 		&AppSetting{},
+ 		&QuotaAutoReset{},
++		&QuotaWarmup{},
+ 		// 通用额度历史按父周期、子百分比状态段顺序注册，确保全新数据库创建真实外键。
+ 		&QuotaCycle{},
+ 		&QuotaPercentSegment{},
+diff --git a/internal/quota/auto_reset.go b/internal/quota/auto_reset.go
+index c014d02..0c3f1bb 100644
+--- a/internal/quota/auto_reset.go
++++ b/internal/quota/auto_reset.go
+@@ -63,7 +63,7 @@ func (s *Service) SetAutoReset(ctx context.Context, authIndex string, revision i
+ 		return s.changeAutoResetStatus(ctx, state, autoResetCancelled)
+ 	}
+ 
+-	identity, _, err := s.autoResetCredential(ctx, authIndex)
++	identity, _, err := s.codexQuotaCredential(ctx, authIndex)
+ 	if err != nil {
+ 		return state, err
+ 	}
+@@ -112,7 +112,7 @@ func (s *Service) changeAutoResetStatus(ctx context.Context, state entities.Quot
+ 	return state, nil
+ }
+ 
+-func (s *Service) autoResetCredential(ctx context.Context, authIndex string) (entities.UsageIdentity, ProviderHandler, error) {
++func (s *Service) codexQuotaCredential(ctx context.Context, authIndex string) (entities.UsageIdentity, ProviderHandler, error) {
+ 	identity, err := repository.GetActiveCredentialUsageIdentityByAuthIndex(ctx, s.db.Clauses(dbresolver.Write), authIndex)
+ 	if errors.Is(err, gorm.ErrRecordNotFound) {
+ 		return identity, nil, ErrNotFound
+@@ -205,7 +205,7 @@ func (s *Service) hasFreshExhaustedWeeklyQuota(state entities.QuotaAutoReset, no
+ }
+ 
+ func (s *Service) checkAutoReset(ctx context.Context, state entities.QuotaAutoReset, now time.Time) error {
+-	identity, handler, err := s.autoResetCredential(ctx, state.AuthIndex)
++	identity, handler, err := s.codexQuotaCredential(ctx, state.AuthIndex)
+ 	if err != nil || !matchesAutoResetCredential(state, identity) {
+ 		return s.handleAutoResetCredentialChange(ctx, state, err)
+ 	}
+@@ -251,7 +251,7 @@ func (s *Service) checkAutoReset(ctx context.Context, state entities.QuotaAutoRe
+ 		_, err = s.changeAutoResetStatus(ctx, state, autoResetNoCredit)
+ 		return err
+ 	}
+-	current, _, err := s.autoResetCredential(ctx, state.AuthIndex)
++	current, _, err := s.codexQuotaCredential(ctx, state.AuthIndex)
+ 	if err != nil || !matchesAutoResetCredential(state, current) {
+ 		return s.handleAutoResetCredentialChange(ctx, state, err)
+ 	}
+diff --git a/internal/quota/codex.go b/internal/quota/codex.go
+index 9fe09ed..9aa5108 100644
+--- a/internal/quota/codex.go
++++ b/internal/quota/codex.go
+@@ -20,24 +20,31 @@ func NewCodexProvider(caller ManagementClient, config APICallConfig) ProviderHan
+ 	return codexProvider{caller: caller, config: config}
+ }
+ 
+-func (p codexProvider) Check(ctx context.Context, input ProviderInput) (ProviderOutput, error) {
+-	// 官方接口已允许不带账号 ID；同步到账号时追加 header，否则只使用通用认证头刷新限额。
+-	headers := copyHeaders(p.config.Headers)
+-	if accountID := optionalAccountID(input.Identity.AccountID); accountID != "" {
+-		headers = mergeHeaders(headers, map[string]string{"Chatgpt-Account-Id": accountID})
+-	}
+-	// 统一调用 CPA api-call，由后端补齐固定 URL/header 和当前账号的动态 header。
+-	request := apicall.Request{
+-		AuthIndex: input.Identity.Identity,
++func (p codexProvider) readUsage(ctx context.Context, identity entities.UsageIdentity) (*CodexUsagePayload, error) {
++	response, err := p.caller.CallManagementAPI(ctx, apicall.Request{
++		AuthIndex: identity.Identity,
+ 		Method:    p.config.Method,
+ 		URL:       p.config.URL,
+-		Header:    headers,
+-	}
+-	response, err := p.caller.CallManagementAPI(ctx, request)
++		Header:    p.requestHeaders(identity),
++	})
+ 	if err != nil {
+-		return ProviderOutput{}, err
++		return nil, err
++	}
++	return parseCodexUsagePayload(response)
++}
++
++func (p codexProvider) sendQuotaWarmup(ctx context.Context, identity entities.UsageIdentity) error {
++	client, ok := p.caller.(interface {
++		SendQuotaWarmup(context.Context, string, string) error
++	})
++	if !ok {
++		return ErrUnsupportedType
+ 	}
+-	usage, err := parseCodexUsagePayload(response)
++	return client.SendQuotaWarmup(ctx, identity.Identity, optionalAccountID(identity.AccountID))
++}
++
++func (p codexProvider) Check(ctx context.Context, input ProviderInput) (ProviderOutput, error) {
++	usage, err := p.readUsage(ctx, input.Identity)
+ 	if err != nil {
+ 		return ProviderOutput{}, err
+ 	}
+diff --git a/internal/quota/warmup.go b/internal/quota/warmup.go
+new file mode 100644
+index 0000000..0a8499b
+--- /dev/null
++++ b/internal/quota/warmup.go
+@@ -0,0 +1,191 @@
++package quota
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"time"
++
++	"cpa-usage-keeper/internal/cpa/dto/apicall"
++	"cpa-usage-keeper/internal/entities"
++
++	"github.com/sirupsen/logrus"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++	"gorm.io/plugin/dbresolver"
++)
++
++const (
++	warmupWorkerInterval = time.Minute
++	warmupAttemptTimeout = 45 * time.Second
++)
++
++var ErrQuotaWarmupConflict = errors.New("quota warm-up state changed")
++
++type codexQuotaWarmer interface {
++	readUsage(context.Context, entities.UsageIdentity) (*CodexUsagePayload, error)
++	sendQuotaWarmup(context.Context, entities.UsageIdentity) error
++}
++
++func (s *Service) quotaWarmupDB(ctx context.Context) *gorm.DB {
++	return s.db.WithContext(ctx).Clauses(dbresolver.Write).Model(&entities.QuotaWarmup{})
++}
++
++func (s *Service) ListQuotaWarmups(ctx context.Context) ([]entities.QuotaWarmup, error) {
++	states := make([]entities.QuotaWarmup, 0)
++	err := s.quotaWarmupDB(ctx).Find(&states).Error
++	return states, err
++}
++
++func (s *Service) SetQuotaWarmup(ctx context.Context, authIndex string, revision int64, enabled bool) (entities.QuotaWarmup, error) {
++	var state entities.QuotaWarmup
++	authIndex = strings.TrimSpace(authIndex)
++	if authIndex == "" || len(authIndex) > 191 || revision < 0 {
++		return state, ErrValidation
++	}
++	db := s.quotaWarmupDB(ctx)
++	if err := db.Where("auth_index = ?", authIndex).Limit(1).Find(&state).Error; err != nil {
++		return state, err
++	}
++	if state.Revision != revision || state.Enabled == enabled {
++		return state, ErrQuotaWarmupConflict
++	}
++	next := state
++	next.AuthIndex, next.Enabled, next.Revision = authIndex, enabled, revision+1
++	next.Status, next.NextCheckUnix, next.ProjectedReset = "off", 0, 0
++	if enabled {
++		identity, handler, err := s.codexQuotaCredential(ctx, authIndex)
++		if err != nil {
++			return state, err
++		}
++		accountID := optionalAccountID(identity.AccountID)
++		if _, ok := handler.(codexQuotaWarmer); !ok || accountID == "" {
++			return state, ErrUnsupportedType
++		}
++		if next.IdentityID != identity.ID || next.AccountID != accountID {
++			next.AttemptHoldUnix, next.WindowSeconds = 0, 0
++		}
++		next.IdentityID, next.AccountID = identity.ID, accountID
++		next.Status, next.NextCheckUnix = "scheduled", next.AttemptHoldUnix
++	}
++	if revision == 0 {
++		if err := checkWarmupWrite(db.Clauses(clause.OnConflict{DoNothing: true}).Create(&next)); err != nil {
++			return state, err
++		}
++		s.Live.Publish("quota_warmup")
++		return next, nil
++	}
++	return next, s.saveWarmup(ctx, state, next)
++}
++
++func checkWarmupWrite(result *gorm.DB) error {
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return ErrQuotaWarmupConflict
++	}
++	return nil
++}
++
++func (s *Service) saveWarmup(ctx context.Context, current, next entities.QuotaWarmup) error {
++	write := s.quotaWarmupDB(ctx).Where("auth_index = ? AND revision = ?", current.AuthIndex, current.Revision).
++		Select("identity_id", "account_id", "enabled", "revision", "status", "next_check_unix", "window_seconds", "attempt_hold_unix", "projected_reset").
++		Updates(&next)
++	if err := checkWarmupWrite(write); err != nil {
++		return err
++	}
++	s.Live.Publish("quota_warmup")
++	return nil
++}
++
++func (s *Service) RunQuotaWarmup(ctx context.Context) {
++	ticker := time.NewTicker(warmupWorkerInterval)
++	defer ticker.Stop()
++	for ctx.Err() == nil {
++		if err := s.runDueWarmups(ctx, time.Now()); err != nil && ctx.Err() == nil {
++			logrus.WithError(err).Warn("could not process quota warm-ups")
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
++func (s *Service) runDueWarmups(ctx context.Context, now time.Time) error {
++	var due []entities.QuotaWarmup
++	if err := s.quotaWarmupDB(ctx).Where("enabled = ? AND next_check_unix <= ?", true, now.Unix()).Find(&due).Error; err != nil {
++		return err
++	}
++	for _, state := range due {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		if err := s.processQuotaWarmup(ctx, state, now); err != nil && !errors.Is(err, ErrQuotaWarmupConflict) {
++			logrus.WithError(err).Warn("could not update a quota warm-up")
++		}
++	}
++	return nil
++}
++
++func (s *Service) processQuotaWarmup(ctx context.Context, state entities.QuotaWarmup, now time.Time) error {
++	if !s.beginReset(state.AuthIndex) {
++		return nil
++	}
++	defer s.finishReset(state.AuthIndex)
++
++	next := state
++	next.Revision++
++	next.Status, next.NextCheckUnix = "quota_unavailable", now.Add(warmupRetryInterval).Unix()
++	identity, handler, err := s.codexQuotaCredential(ctx, state.AuthIndex)
++	switch {
++	case errors.Is(err, ErrNotFound) || (err == nil && (identity.ID != state.IdentityID || optionalAccountID(identity.AccountID) != state.AccountID)):
++		next.Enabled, next.Status, next.NextCheckUnix = false, "account_changed", 0
++		return s.saveWarmup(ctx, state, next)
++	case errors.Is(err, ErrUnsupportedType):
++		next.Status = "credential_unavailable"
++		return s.saveWarmup(ctx, state, next)
++	case err != nil:
++		return err
++	}
++	warmer, ok := handler.(codexQuotaWarmer)
++	if !ok {
++		return s.saveWarmup(ctx, state, next)
++	}
++	attemptCtx, cancel := context.WithTimeout(ctx, warmupAttemptTimeout)
++	defer cancel()
++	probeCtx := apicall.WithQuotaSource(attemptCtx, string(RefreshSourceScheduled))
++	usage, err := warmer.readUsage(probeCtx, identity)
++	if err != nil || usage == nil {
++		next.ProjectedReset = 0
++		return s.saveWarmup(ctx, state, next)
++	}
++
++	schedule := planQuotaWarmup(usage.RateLimit, now, state.ProjectedReset)
++	next.Status, next.ProjectedReset = schedule.status, schedule.projectedReset
++	next.NextCheckUnix = max(schedule.nextCheckUnix, state.AttemptHoldUnix)
++	if schedule.windowSeconds > 0 {
++		next.WindowSeconds = schedule.windowSeconds
++	}
++	if !schedule.shouldSend || now.Unix() < state.AttemptHoldUnix {
++		return s.saveWarmup(ctx, state, next)
++	}
++
++	// Claim before dispatch. A crash or lost response leaves the full-window hold
++	// in place, so a restart or a toggle cannot repeat a possibly accepted request.
++	next.Status = "unconfirmed"
++	next.AttemptHoldUnix = time.Now().Unix() + schedule.windowSeconds
++	next.NextCheckUnix = next.AttemptHoldUnix
++	if err := s.saveWarmup(attemptCtx, state, next); err != nil {
++		return err
++	}
++	if err := warmer.sendQuotaWarmup(attemptCtx, identity); err != nil {
++		return nil
++	}
++	confirmed := next
++	confirmed.Revision++
++	confirmed.Status = "sent"
++	return s.saveWarmup(ctx, next, confirmed)
++}
+diff --git a/internal/quota/warmup_schedule.go b/internal/quota/warmup_schedule.go
+new file mode 100644
+index 0000000..89b5dcc
+--- /dev/null
++++ b/internal/quota/warmup_schedule.go
+@@ -0,0 +1,96 @@
++package quota
++
++import (
++	"math"
++	"time"
++)
++
++const (
++	warmupRetryInterval      = 5 * time.Minute
++	warmupProjectionInterval = time.Minute
++	maxWarmupWindowSeconds   = 31 * 24 * 60 * 60
++)
++
++type warmupSchedule struct {
++	windowSeconds  int64
++	nextCheckUnix  int64
++	projectedReset int64
++	status         string
++	shouldSend     bool
++}
++
++func planQuotaWarmup(limit *CodexRateLimitInfo, now time.Time, previousProjection int64) warmupSchedule {
++	schedule := warmupSchedule{nextCheckUnix: now.Add(warmupRetryInterval).Unix(), status: "quota_unavailable"}
++	if limit == nil {
++		return schedule
++	}
++	windows := []*CodexUsageWindow{limit.PrimaryWindow, limit.SecondaryWindow}
++	var shortest *CodexUsageWindow
++	for _, window := range windows {
++		if window == nil {
++			continue
++		}
++		if window.LimitWindowSeconds <= 0 || window.LimitWindowSeconds > maxWarmupWindowSeconds {
++			return schedule
++		}
++		if shortest == nil || window.LimitWindowSeconds < shortest.LimitWindowSeconds {
++			shortest = window
++		}
++	}
++	if shortest == nil {
++		return schedule
++	}
++	schedule.windowSeconds = shortest.LimitWindowSeconds
++	if limit.Allowed == nil {
++		return schedule
++	}
++	if !*limit.Allowed || (limit.LimitReached != nil && *limit.LimitReached) {
++		schedule.status = "quota_exhausted"
++		return schedule
++	}
++	for _, window := range windows {
++		if window == nil {
++			continue
++		}
++		if !window.HasUsedPercent || math.IsNaN(window.UsedPercent) || window.UsedPercent < 0 {
++			return schedule
++		}
++		if window.UsedPercent >= 100 {
++			schedule.status = "quota_exhausted"
++			return schedule
++		}
++	}
++
++	latestReset := now.Unix() + schedule.windowSeconds + 10
++	if shortest.ResetAt < 0 || shortest.ResetAt > latestReset ||
++		shortest.ResetAfterSeconds < 0 || shortest.ResetAfterSeconds > schedule.windowSeconds+10 {
++		return schedule
++	}
++	resetUnix := shortest.ResetAt
++	if resetUnix == 0 && shortest.ResetAfterSeconds > 0 {
++		resetUnix = now.Unix() + shortest.ResetAfterSeconds
++	}
++	unused := shortest.UsedPercent == 0 &&
++		(shortest.WindowUsageTokens == nil || *shortest.WindowUsageTokens == 0) &&
++		(shortest.WindowUsageCost == nil || *shortest.WindowUsageCost == 0)
++	if resetUnix > now.Unix() {
++		schedule.status = "waiting"
++		schedule.nextCheckUnix = resetUnix + 1
++		// Codex can show a full-length, moving reset estimate for an idle window.
++		// Check that it moves before treating it as idle, since usage may round to 0%.
++		if unused && shortest.ResetAfterSeconds == schedule.windowSeconds {
++			projectionShift := time.Duration(resetUnix-previousProjection) * time.Second
++			if previousProjection != 0 && projectionShift >= warmupProjectionInterval/2 && projectionShift <= 3*warmupProjectionInterval {
++				schedule.shouldSend = true
++			} else if previousProjection == 0 || resetUnix != previousProjection {
++				schedule.projectedReset = resetUnix
++				schedule.nextCheckUnix = now.Add(warmupProjectionInterval).Unix()
++			}
++		}
++		return schedule
++	}
++	if unused {
++		schedule.shouldSend = true
++	}
++	return schedule
++}
+diff --git a/internal/quota/warmup_test.go b/internal/quota/warmup_test.go
+new file mode 100644
+index 0000000..f6c903e
+--- /dev/null
++++ b/internal/quota/warmup_test.go
+@@ -0,0 +1,175 @@
++package quota
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"cpa-usage-keeper/internal/entities"
++)
++
++func warmupWindow(seconds, resetAfter int64, used float64, now time.Time) *CodexUsageWindow {
++	return &CodexUsageWindow{
++		LimitWindowSeconds: seconds, UsedPercent: used, HasUsedPercent: true,
++		ResetAfterSeconds: resetAfter, ResetAt: now.Unix() + resetAfter,
++	}
++}
++
++func TestQuotaWarmupFollowsShortestWindow(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	allowed := true
++	weekly := warmupWindow(quotaWindowSevenDaySeconds, 3*24*60*60, 20, now)
++	hourly := warmupWindow(quotaWindowFiveHourSeconds, 60, 0, now)
++	limit := &CodexRateLimitInfo{Allowed: &allowed, PrimaryWindow: weekly, SecondaryWindow: hourly}
++	plan := planQuotaWarmup(limit, now, 0)
++	if plan.shouldSend || plan.windowSeconds != quotaWindowFiveHourSeconds || plan.nextCheckUnix != hourly.ResetAt+1 {
++		t.Fatalf("active short window: %+v", plan)
++	}
++	hourly.ResetAt, hourly.ResetAfterSeconds = now.Unix(), 0
++	plan = planQuotaWarmup(limit, now, 0)
++	if !plan.shouldSend || plan.windowSeconds != quotaWindowFiveHourSeconds {
++		t.Fatalf("idle short window with active weekly window: %+v", plan)
++	}
++	weekly.UsedPercent = 100
++	if plan := planQuotaWarmup(limit, now, 0); plan.shouldSend || plan.status != "quota_exhausted" {
++		t.Fatalf("exhausted weekly window: %+v", plan)
++	}
++	limit.SecondaryWindow = nil
++	weekly = warmupWindow(quotaWindowSevenDaySeconds, 0, 0, now)
++	limit.PrimaryWindow = weekly
++	if plan := planQuotaWarmup(limit, now, 0); !plan.shouldSend || plan.windowSeconds != quotaWindowSevenDaySeconds {
++		t.Fatalf("weekly-only account: %+v", plan)
++	}
++	weekly.HasUsedPercent = false
++	if plan := planQuotaWarmup(limit, now, 0); plan.shouldSend {
++		t.Fatalf("missing usage was treated as zero: %+v", plan)
++	}
++}
++
++func TestQuotaWarmupDistinguishesActiveAndProjectedTimers(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	allowed := true
++	limit := &CodexRateLimitInfo{Allowed: &allowed, PrimaryWindow: warmupWindow(quotaWindowFiveHourSeconds, quotaWindowFiveHourSeconds, 0, now)}
++	first := planQuotaWarmup(limit, now, 0)
++	if first.shouldSend || first.projectedReset == 0 || first.nextCheckUnix != now.Add(warmupProjectionInterval).Unix() {
++		t.Fatalf("single full-length deadline triggered generation: %+v", first)
++	}
++	later := now.Add(warmupProjectionInterval)
++	limit.PrimaryWindow.ResetAfterSeconds -= int64(warmupProjectionInterval.Seconds())
++	if plan := planQuotaWarmup(limit, later, first.projectedReset); plan.shouldSend || plan.nextCheckUnix != first.projectedReset+1 {
++		t.Fatalf("stationary deadline: %+v", plan)
++	}
++	limit.PrimaryWindow = warmupWindow(quotaWindowFiveHourSeconds, quotaWindowFiveHourSeconds, 0, later)
++	if plan := planQuotaWarmup(limit, later, first.projectedReset); !plan.shouldSend {
++		t.Fatalf("moving idle deadline: %+v", plan)
++	}
++	tokens := int64(42)
++	limit.PrimaryWindow.WindowUsageTokens = &tokens
++	if plan := planQuotaWarmup(limit, later, first.projectedReset); plan.shouldSend {
++		t.Fatalf("usage recorded below displayed percentage precision: %+v", plan)
++	}
++}
++
++type quotaWarmupFixture struct {
++	autoResetProviderFixture
++	window       *CodexUsageWindow
++	sent         int
++	loseResponse bool
++	beforeRead   func()
++}
++
++func (f *quotaWarmupFixture) readUsage(context.Context, entities.UsageIdentity) (*CodexUsagePayload, error) {
++	if f.beforeRead != nil {
++		f.beforeRead()
++	}
++	allowed := true
++	return &CodexUsagePayload{RateLimit: &CodexRateLimitInfo{Allowed: &allowed, PrimaryWindow: f.window}}, nil
++}
++
++func (f *quotaWarmupFixture) sendQuotaWarmup(_ context.Context, identity entities.UsageIdentity) error {
++	if identity.Identity != "codex-fixture" || optionalAccountID(identity.AccountID) != "account-one" {
++		return errors.New("wrong credential")
++	}
++	f.sent++
++	if f.loseResponse {
++		return errors.New("response lost")
++	}
++	return nil
++}
++
++func TestQuotaWarmupPersistsDispatchHoldAndRejectsCredentialReplacement(t *testing.T) {
++	ctx := context.Background()
++	now := time.Now().Truncate(time.Second)
++	warmer := &quotaWarmupFixture{window: warmupWindow(quotaWindowFiveHourSeconds, 0, 0, now), loseResponse: true}
++	service, db, index := autoResetFixture(t, &warmer.autoResetProviderFixture)
++	service.registry = NewProviderRegistry(map[string]ProviderHandler{"codex": warmer})
++	if err := db.Model(&entities.UsageIdentity{}).Where("identity = ?", index).Update("account_id", "account-one").Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := service.runDueWarmups(ctx, now); err != nil || warmer.sent != 0 {
++		t.Fatalf("default-off worker sent %d requests (%v)", warmer.sent, err)
++	}
++	state, err := service.SetQuotaWarmup(ctx, index, 0, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := service.processQuotaWarmup(ctx, state, now); err != nil {
++		t.Fatal(err)
++	}
++	states, err := service.ListQuotaWarmups(ctx)
++	if err != nil || len(states) != 1 || states[0].Status != "unconfirmed" || warmer.sent != 1 {
++		t.Fatalf("unexpected attempt: %+v, sent %d (%v)", states, warmer.sent, err)
++	}
++	hold := states[0].AttemptHoldUnix
++	if hold < now.Unix()+quotaWindowFiveHourSeconds || states[0].NextCheckUnix != hold {
++		t.Fatalf("missing persistent hold: %+v", states[0])
++	}
++	if err := service.processQuotaWarmup(ctx, state, now); !errors.Is(err, ErrQuotaWarmupConflict) || warmer.sent != 1 {
++		t.Fatalf("stale worker sent %d requests (%v)", warmer.sent, err)
++	}
++	off, err := service.SetQuotaWarmup(ctx, index, states[0].Revision, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	on, err := service.SetQuotaWarmup(ctx, index, off.Revision, true)
++	if err != nil || on.NextCheckUnix != hold {
++		t.Fatalf("toggle lost hold: %+v (%v)", on, err)
++	}
++	if err := service.runDueWarmups(ctx, time.Unix(hold-1, 0)); err != nil || warmer.sent != 1 {
++		t.Fatalf("worker retried within the window: %d (%v)", warmer.sent, err)
++	}
++	if err := db.Model(&entities.UsageIdentity{}).Where("identity = ?", index).Update("account_id", "account-two").Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := service.runDueWarmups(ctx, time.Unix(hold, 0)); err != nil || warmer.sent != 1 {
++		t.Fatalf("worker sent to a replacement credential: %d (%v)", warmer.sent, err)
++	}
++	states, err = service.ListQuotaWarmups(ctx)
++	if err != nil || len(states) != 1 || states[0].Enabled || states[0].Status != "account_changed" {
++		t.Fatalf("replacement was not disarmed: %+v (%v)", states, err)
++	}
++}
++
++func TestQuotaWarmupCancellationWinsBeforeDispatch(t *testing.T) {
++	ctx := context.Background()
++	now := time.Now().Truncate(time.Second)
++	warmer := &quotaWarmupFixture{window: warmupWindow(quotaWindowFiveHourSeconds, 0, 0, now)}
++	service, db, index := autoResetFixture(t, &warmer.autoResetProviderFixture)
++	service.registry = NewProviderRegistry(map[string]ProviderHandler{"codex": warmer})
++	if err := db.Model(&entities.UsageIdentity{}).Where("identity = ?", index).Update("account_id", "account-one").Error; err != nil {
++		t.Fatal(err)
++	}
++	state, err := service.SetQuotaWarmup(ctx, index, 0, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	warmer.beforeRead = func() {
++		if _, err := service.SetQuotaWarmup(ctx, index, state.Revision, false); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := service.processQuotaWarmup(ctx, state, now); !errors.Is(err, ErrQuotaWarmupConflict) || warmer.sent != 0 {
++		t.Fatalf("disabled warm-up dispatched %d times (%v)", warmer.sent, err)
++	}
++}
+diff --git a/internal/repository/migration/20261203_quota_warmups.go b/internal/repository/migration/20261203_quota_warmups.go
+new file mode 100644
+index 0000000..d2c8044
+--- /dev/null
++++ b/internal/repository/migration/20261203_quota_warmups.go
+@@ -0,0 +1,14 @@
++package migration
++
++import (
++	"cpa-usage-keeper/internal/entities"
++
++	"gorm.io/gorm"
++)
++
++func createQuotaWarmups(tx *gorm.DB) error {
++	if tx.Migrator().HasTable(&entities.QuotaWarmup{}) {
++		return nil
++	}
++	return tx.Migrator().CreateTable(&entities.QuotaWarmup{})
++}
+diff --git a/internal/repository/migration/migration.go b/internal/repository/migration/migration.go
+index dc2e806..42c63a2 100644
+--- a/internal/repository/migration/migration.go
++++ b/internal/repository/migration/migration.go
+@@ -329,6 +329,7 @@ func orderedMigrations() []databaseMigration {
+ 		{version: migrationAddPluginAPIKeySources, run: addPluginAPIKeySourcesMigration},
+ 		{version: migrationAddPromptPreviews, run: addPromptPreviewsMigration},
+ 		{version: "20261126_quota_auto_resets", run: createQuotaAutoResets},
++		{version: "20261203_quota_warmups", run: createQuotaWarmups},
+ 	}
+ }
+ 
+diff --git a/internal/repository/migration/test/migration_test.go b/internal/repository/migration/test/migration_test.go
+index a212970..1016957 100644
+--- a/internal/repository/migration/test/migration_test.go
++++ b/internal/repository/migration/test/migration_test.go
+@@ -105,6 +105,7 @@ func TestOrderedMigrationsPreservesExecutionOrder(t *testing.T) {
+ 		"20261028_plugin_api_key_sources",
+ 		"20261108_prompt_previews",
+ 		"20261126_quota_auto_resets",
++		"20261203_quota_warmups",
+ 	}
+ 	assertStringSlicesEqual(t, want, got)
+ }
+diff --git a/web/src/components/usage/credentials/CredentialSections.module.scss b/web/src/components/usage/credentials/CredentialSections.module.scss
+index 7eecc47..2a963fd 100644
+--- a/web/src/components/usage/credentials/CredentialSections.module.scss
++++ b/web/src/components/usage/credentials/CredentialSections.module.scss
+@@ -1563,7 +1563,14 @@ $credential-health-tooltip-border-width: 1px;
+   border-top: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
+ }
+ 
+-.credentialAutoReset {
++.credentialQuotaActions {
++  display: grid;
++  gap: 4px;
++  min-width: 0;
++}
++
++.credentialAutoReset,
++.credentialQuotaAction {
+   display: flex;
+   align-items: center;
+   flex-wrap: wrap;
+diff --git a/web/src/components/usage/credentials/CredentialsSection.tsx b/web/src/components/usage/credentials/CredentialsSection.tsx
+index 3a71399..6ea2307 100644
+--- a/web/src/components/usage/credentials/CredentialsSection.tsx
++++ b/web/src/components/usage/credentials/CredentialsSection.tsx
+@@ -25,6 +25,7 @@ import { CredentialKimiSiteBadge, kimiCredentialSite } from './CredentialKimiSit
+ import { CredentialCardGrid, CredentialCardShell, CredentialSectionShell, CredentialsPagination, MetricPill, RequestMetric, TonePercent, cacheReadRateTone, capitalize, credentialToneClassName, formatCredentialNumber, successRateTone } from './CredentialSectionShell'
+ import { QuotaPolicyPanel } from './QuotaPolicyPanel'
+ import { QuotaAutoResetControl, useQuotaAutoResets } from './QuotaAutoResetControl'
++import { QuotaWarmupControl, useQuotaWarmups } from './QuotaWarmupControl'
+ import { CredentialPriorityEditor } from './CredentialPriorityEditor'
+ import { ProviderBrandIcon, providerBrandIconKey } from '@/components/ProviderBrandIcon'
+ import { CredentialStatusToggle } from './CredentialStatusToggle'
+@@ -147,7 +148,9 @@ function credentialQuotaProvider(row: CredentialRow) {
+ 
+ export function CredentialsSection({ reportingOnly = false, rows, timeZone, total, page, totalPages, pageSize, activeOnly, sort, loading, quotaRefreshing, quotaRefreshError, quotaInspectionStatus, quotaInspectionLoading, quotaInspectionStarting, quotaInspectionError, onPageChange, onPageSizeChange, onActiveOnlyChange, onSortChange, onRefreshQuota, onRefreshQuotaForAuthIndex, onResetQuotaForAuthIndex, editFallbackRef, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority, onRefreshInspectionStatus, onStartInspection, onAfterInvalidAccountAction }: CredentialsSectionProps) {
+   const { t } = useTranslation()
+-  const autoResets = useQuotaAutoResets(!reportingOnly && rows.some(row => !row.identity.is_deleted && credentialQuotaProvider(row) === 'codex'))
++  const showCodexActions = !reportingOnly && rows.some(row => !row.identity.is_deleted && credentialQuotaProvider(row) === 'codex')
++  const autoResets = useQuotaAutoResets(showCodexActions)
++  const warmups = useQuotaWarmups(showCodexActions)
+   const [inspectionOpen, setInspectionOpen] = useState(false)
+   const [providerStatsOpen, setProviderStatsOpen] = useState(false)
+   const [quotaUsageMode, setQuotaUsageMode] = useState<QuotaUsageMode>('current')
+@@ -358,13 +361,20 @@ export function CredentialsSection({ reportingOnly = false, rows, timeZone, tota
+               </>
+             )}
+             leadingAction={!reportingOnly && !row.identity.is_deleted && quotaProvider === 'codex' && (
+-              <QuotaAutoResetControl
+-                key={row.identity.identity}
+-                authIndex={row.identity.identity}
+-                displayName={row.displayName}
+-                disabled={row.identity.disabled === true}
+-                autoResets={autoResets}
+-              />
++              <div className={styles.credentialQuotaActions} key={row.identity.identity}>
++                <QuotaAutoResetControl
++                  authIndex={row.identity.identity}
++                  displayName={row.displayName}
++                  disabled={row.identity.disabled === true}
++                  autoResets={autoResets}
++                />
++                <QuotaWarmupControl
++                  authIndex={row.identity.identity}
++                  displayName={row.displayName}
++                  disabled={row.identity.disabled === true}
++                  warmups={warmups}
++                />
++              </div>
+             )}
+             actions={!reportingOnly && (
+               <>
+diff --git a/web/src/components/usage/credentials/QuotaWarmupControl.tsx b/web/src/components/usage/credentials/QuotaWarmupControl.tsx
+new file mode 100644
+index 0000000..9f467a6
+--- /dev/null
++++ b/web/src/components/usage/credentials/QuotaWarmupControl.tsx
+@@ -0,0 +1,131 @@
++import { useCallback, useEffect, useState } from 'react'
++import { useTranslation } from 'react-i18next'
++import { Button } from '@/components/ui/Button'
++import { Modal } from '@/components/ui/Modal'
++import { accountActionError } from '@/lib/accountErrors'
++import { apiFetch, apiPath, parseApiError } from '@/lib/api'
++import { startLiveRefresh } from '@/lib/live'
++import { formatBrowserDateTime } from '@/utils/browserDateTime'
++import styles from './CredentialSections.module.scss'
++
++interface WarmupState {
++  auth_index: string
++  enabled: boolean
++  revision: number
++  status: string
++  next_check_unix?: number
++}
++
++export function useQuotaWarmups(enabled: boolean) {
++  const [states, setStates] = useState<Record<string, WarmupState> | null>(null)
++  const [loadError, setLoadError] = useState(false)
++
++  const merge = useCallback((items: WarmupState[]) => {
++    setStates(previous => {
++      const next = { ...previous }
++      for (const item of items) {
++        if ((next[item.auth_index]?.revision ?? 0) < item.revision) next[item.auth_index] = item
++      }
++      return next
++    })
++  }, [])
++
++  useEffect(() => {
++    if (!enabled) return
++    return startLiveRefresh(async signal => {
++      try {
++        const response = await apiFetch(apiPath('/quota/warm-ups'), { signal })
++        if (!response.ok) throw new Error('Quota warm-up status unavailable')
++        const result = await response.json() as { items: WarmupState[] }
++        if (signal.aborted) return
++        merge(result.items)
++        setLoadError(false)
++      } catch {
++        if (!signal.aborted) setLoadError(true)
++      }
++    }, ['quota_warmup', 'clock'])
++  }, [enabled, merge])
++
++  const setEnabled = async (authIndex: string, revision: number, next: boolean) => {
++    const response = await apiFetch(apiPath(`/quota/warm-ups/${encodeURIComponent(authIndex)}`), {
++      method: 'PUT',
++      headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ enabled: next, revision }),
++    })
++    if (!response.ok) await parseApiError(response, 'Could not save quota warm-up')
++    merge([await response.json() as WarmupState])
++  }
++
++  return { states, loadError, setEnabled }
++}
++
++interface QuotaWarmupControlProps {
++  authIndex: string
++  displayName: string
++  disabled?: boolean
++  warmups: ReturnType<typeof useQuotaWarmups>
++}
++
++export function QuotaWarmupControl({ authIndex, displayName, disabled, warmups }: QuotaWarmupControlProps) {
++  const { t } = useTranslation()
++  const [confirmationOpen, setConfirmationOpen] = useState(false)
++  const [saving, setSaving] = useState(false)
++  const [error, setError] = useState('')
++  const state = warmups.states?.[authIndex]
++  const enabled = state?.enabled === true
++  const nextCheck = state?.next_check_unix
++  const status = state && state.status !== 'off' ? t(`usage_stats.credentials_warmup_${state.status}`) : ''
++  const nextCheckText = nextCheck ? t('usage_stats.credentials_warmup_next_check', {
++    time: formatBrowserDateTime(nextCheck * 1000),
++  }) : undefined
++
++  const save = async (next: boolean) => {
++    setSaving(true)
++    setError('')
++    try {
++      await warmups.setEnabled(authIndex, state?.revision ?? 0, next)
++      setConfirmationOpen(false)
++    } catch (caught) {
++      setError(accountActionError(caught, t('usage_stats.credentials_warmup_save_failed')))
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  return (
++    <div className={styles.credentialQuotaAction}>
++      <Button
++        type="button"
++        size="sm"
++        variant="ghost"
++        disabled={saving || !warmups.states || (!enabled && disabled)}
++        onClick={() => {
++          if (enabled) void save(false)
++          else { setError(''); setConfirmationOpen(true) }
++        }}
++      >
++        {t(enabled ? 'usage_stats.credentials_warmup_stop' : 'usage_stats.credentials_warmup_button')}
++      </Button>
++      {status && <span role="status" title={nextCheckText}>{status}</span>}
++      {!warmups.states && warmups.loadError && <span role="status">{t('usage_stats.credentials_warmup_load_failed')}</span>}
++      {error && !confirmationOpen && <span role="alert">{error}</span>}
++      <Modal
++        open={confirmationOpen}
++        title={t('usage_stats.credentials_warmup_button')}
++        onClose={() => setConfirmationOpen(false)}
++        closeDisabled={saving}
++        footer={(
++          <>
++            <Button variant="secondary" disabled={saving} onClick={() => setConfirmationOpen(false)}>{t('common.cancel')}</Button>
++            <Button loading={saving} disabled={disabled || enabled} onClick={() => void save(true)}>
++              {t('usage_stats.credentials_warmup_enable')}
++            </Button>
++          </>
++        )}
++      >
++        <p>{t('usage_stats.credentials_warmup_confirm', { name: displayName })}</p>
++        {error && <p role="alert">{error}</p>}
++      </Modal>
++    </div>
++  )
++}
+diff --git a/web/src/i18n/index.ts b/web/src/i18n/index.ts
+index c172726..d76b1a6 100644
+--- a/web/src/i18n/index.ts
++++ b/web/src/i18n/index.ts
+@@ -734,6 +734,21 @@ const resources = {
+         credentials_quota_reset_message_prompt: 'Consume 1 credit to reset now?',
+         credentials_quota_reset_confirm: 'Reset',
+         credentials_auto_reset_button: 'Auto-reset once',
++        credentials_warmup_button: 'Quota warm-up',
++        credentials_warmup_enable: 'Enable warm-up',
++        credentials_warmup_stop: 'Stop warm-up',
++        credentials_warmup_confirm: 'Keeper sends a small Codex request for {{name}} when its shortest quota window is idle. If the account has 5-hour and weekly limits, the 5-hour window sets the schedule. The request uses a small amount of quota and may run as soon as you enable this.',
++        credentials_warmup_scheduled: 'Warm-up enabled',
++        credentials_warmup_waiting: 'Waiting for quota window',
++        credentials_warmup_sent: 'Warm-up sent',
++        credentials_warmup_unconfirmed: 'Warm-up unconfirmed',
++        credentials_warmup_account_changed: 'Credential changed. Re-enable warm-up.',
++        credentials_warmup_credential_unavailable: 'Credential unavailable',
++        credentials_warmup_quota_exhausted: 'Waiting for quota to recover',
++        credentials_warmup_quota_unavailable: 'Waiting for quota information',
++        credentials_warmup_next_check: 'Next check at {{time}}',
++        credentials_warmup_load_failed: 'Warm-up status unavailable',
++        credentials_warmup_save_failed: 'Could not save quota warm-up',
+         credentials_auto_reset_cancel: 'Cancel auto-reset',
+         credentials_auto_reset_arm: 'Arm auto-reset',
+         credentials_auto_reset_confirm: 'Keeper will use one available reset when {{name}}’s weekly Codex quota reaches 0%. It may run immediately if the quota is already exhausted. Auto-reset switches off after the attempt or if no reset is available.',
+@@ -1887,6 +1902,21 @@ const resources = {
+         credentials_quota_reset_message_prompt: '是否消耗 1 次立即重置？',
+         credentials_quota_reset_confirm: '确认重置',
+         credentials_auto_reset_button: '自动重置一次',
++        credentials_warmup_button: '额度预热',
++        credentials_warmup_enable: '启用预热',
++        credentials_warmup_stop: '停止预热',
++        credentials_warmup_confirm: '当 {{name}} 最短的额度周期空闲时，Keeper 会发送一个简短的 Codex 请求。如果账户同时有 5 小时和每周额度，以 5 小时周期为准。请求会消耗少量额度，也可能在启用后立即发送。',
++        credentials_warmup_scheduled: '预热已启用',
++        credentials_warmup_waiting: '等待额度周期',
++        credentials_warmup_sent: '预热请求已发送',
++        credentials_warmup_unconfirmed: '无法确认预热请求',
++        credentials_warmup_account_changed: '凭据已更改，请重新启用预热。',
++        credentials_warmup_credential_unavailable: '凭据不可用',
++        credentials_warmup_quota_exhausted: '等待额度恢复',
++        credentials_warmup_quota_unavailable: '等待额度信息',
++        credentials_warmup_next_check: '下次检查时间为 {{time}}',
++        credentials_warmup_load_failed: '无法获取预热状态',
++        credentials_warmup_save_failed: '无法保存额度预热设置',
+         credentials_auto_reset_cancel: '取消自动重置',
+         credentials_auto_reset_arm: '启用自动重置',
+         credentials_auto_reset_confirm: '当 {{name}} 的 Codex 每周额度降至 0% 时，Keeper 将使用一次可用的重置。若额度已耗尽，可能立即执行。尝试后或无可用重置时，自动重置将关闭。',
+@@ -3039,6 +3069,21 @@ const resources = {
+         credentials_quota_reset_message_prompt: '是否消耗 1 次立即重置？',
+         credentials_quota_reset_confirm: '確認重置',
+         credentials_auto_reset_button: '自動重置一次',
++        credentials_warmup_button: '額度預熱',
++        credentials_warmup_enable: '啟用預熱',
++        credentials_warmup_stop: '停止預熱',
++        credentials_warmup_confirm: '當 {{name}} 最短的額度週期閒置時，Keeper 會傳送一個簡短的 Codex 請求。如果帳戶同時有 5 小時和每週額度，以 5 小時週期為準。請求會消耗少量額度，也可能在啟用後立即傳送。',
++        credentials_warmup_scheduled: '預熱已啟用',
++        credentials_warmup_waiting: '等待額度週期',
++        credentials_warmup_sent: '預熱請求已傳送',
++        credentials_warmup_unconfirmed: '無法確認預熱請求',
++        credentials_warmup_account_changed: '憑證已變更，請重新啟用預熱。',
++        credentials_warmup_credential_unavailable: '憑證無法使用',
++        credentials_warmup_quota_exhausted: '等待額度恢復',
++        credentials_warmup_quota_unavailable: '等待額度資訊',
++        credentials_warmup_next_check: '下次檢查時間為 {{time}}',
++        credentials_warmup_load_failed: '無法取得預熱狀態',
++        credentials_warmup_save_failed: '無法儲存額度預熱設定',
+         credentials_auto_reset_cancel: '取消自動重置',
+         credentials_auto_reset_arm: '啟用自動重置',
+         credentials_auto_reset_confirm: '當 {{name}} 的 Codex 每週額度降至 0% 時，Keeper 將使用一次可用的重置。若額度已耗盡，可能立即執行。嘗試後或無可用重置時，自動重置將關閉。',
+diff --git a/web/src/lib/live.ts b/web/src/lib/live.ts
+index ca7fdc8..163e726 100644
+--- a/web/src/lib/live.ts
++++ b/web/src/lib/live.ts
+@@ -1,6 +1,6 @@
+ import { apiFetch, apiPath } from './api';
+ 
+-export type LiveTopic = 'sync' | 'usage' | 'quota' | 'accounts' | 'clock' | 'rebalance' | 'routing' | 'auto_reset';
++export type LiveTopic = 'sync' | 'usage' | 'quota' | 'accounts' | 'clock' | 'rebalance' | 'routing' | 'auto_reset' | 'quota_warmup';
+ export type LiveStatus = 'connecting' | 'live' | 'reconnecting' | 'paused';
+ type Listener = (topics: LiveTopic[]) => void;
+ const listeners = new Set<Listener>();
+@@ -40,7 +40,7 @@ async function connect() {
+         if (!data) continue;
+         const payload = JSON.parse(data) as { topics?: unknown };
+         if (!Array.isArray(payload.topics)) continue;
+-        const topics = payload.topics.filter((topic): topic is LiveTopic => ['sync', 'usage', 'quota', 'accounts', 'clock', 'rebalance', 'routing', 'auto_reset'].includes(String(topic)));
++        const topics = payload.topics.filter((topic): topic is LiveTopic => ['sync', 'usage', 'quota', 'accounts', 'clock', 'rebalance', 'routing', 'auto_reset', 'quota_warmup'].includes(String(topic)));
+         attempts = 0; setStatus('live'); listeners.forEach(listener => listener(topics));
+       }
+     }

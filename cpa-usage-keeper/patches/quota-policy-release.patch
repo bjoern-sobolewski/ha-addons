@@ -1,0 +1,202 @@
+diff --git a/web/src/components/usage/credentials/QuotaPolicyPanel.module.scss b/web/src/components/usage/credentials/QuotaPolicyPanel.module.scss
+index d5fb80a..ad1d8c6 100644
+--- a/web/src/components/usage/credentials/QuotaPolicyPanel.module.scss
++++ b/web/src/components/usage/credentials/QuotaPolicyPanel.module.scss
+@@ -12,5 +12,8 @@
+ .heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+ .excluded { color: var(--danger-color, #d44747); }
+ .window { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 8px 0; }
+-.window small { display: block; color: var(--text-secondary); }
++.windowEditor { display: grid; gap: 6px; padding: 8px 0; }
++.windowEditor small { display: block; color: var(--text-secondary); }
++.windowFields { display: flex; flex-wrap: wrap; gap: 6px 12px; }
++.windowFields label { display: grid; align-content: start; gap: 4px; min-width: 0; }
+ .actions { display: flex; gap: 8px; margin-top: 10px; }
+diff --git a/web/src/components/usage/credentials/QuotaPolicyPanel.tsx b/web/src/components/usage/credentials/QuotaPolicyPanel.tsx
+index a85270e..f62dd32 100644
+--- a/web/src/components/usage/credentials/QuotaPolicyPanel.tsx
++++ b/web/src/components/usage/credentials/QuotaPolicyPanel.tsx
+@@ -8,6 +8,8 @@ export interface PolicyWindow {
+   id: string
+   label: string
+   minimum_remaining_percent: number | null
++  minimum_released?: boolean
++  max_release_before_reset_minutes?: number
+   remaining_percent: number | null
+   observed_at: string
+   reset_at: string
+@@ -23,6 +25,7 @@ export interface AccountPolicy {
+   provider: string
+   manually_disabled: boolean
+   thresholds: Record<string, number>
++  release_before_reset_minutes?: Record<string, number>
+   windows: PolicyWindow[]
+   excluded: boolean
+   reason: string
+@@ -58,6 +61,7 @@ function subscribe(listener: () => void) {
+ 
+ export const policyReason = (reason: string) => ({
+   minimum_reached: 'Minimum reached',
++  quota_exhausted: 'Quota exhausted',
+   quota_unknown: 'Quota unknown — awaiting observation',
+   quota_stale: 'Quota older than 15 minutes — awaiting observation',
+   awaiting_reset_observation: 'Reset passed — awaiting fresh observation',
+@@ -82,6 +86,8 @@ function SupportedQuotaPolicyPanel({ authIndex, provider }: { authIndex: string;
+   const [editing, setEditing] = useState(false)
+   const [draft, setDraft] = useState<Record<string, string>>({})
+   const [expected, setExpected] = useState<Record<string, number>>({})
++  const [releaseDraft, setReleaseDraft] = useState<Record<string, string>>({})
++  const [expectedRelease, setExpectedRelease] = useState<Record<string, number> | null>(null)
+   const [behavior, setBehavior] = useState<RebalanceSettings>(defaultRebalanceSettings)
+   const [expectedBehavior, setExpectedBehavior] = useState<RebalanceSettings>(defaultRebalanceSettings)
+   const [windows, setWindows] = useState<PolicyWindow[]>([])
+@@ -91,6 +97,9 @@ function SupportedQuotaPolicyPanel({ authIndex, provider }: { authIndex: string;
+   const configured = Object.keys(account.thresholds).length > 0
+   const begin = () => {
+     setExpected({ ...account.thresholds })
++    const release = account.release_before_reset_minutes
++    setExpectedRelease(release ? { ...release } : null)
++    setReleaseDraft(Object.fromEntries(Object.entries(release ?? {}).map(([id, minutes]) => [id, String(minutes)])))
+     setBehavior({ ...(account.rebalance_settings ?? defaultRebalanceSettings) })
+     setExpectedBehavior({ ...(account.rebalance_settings ?? defaultRebalanceSettings) })
+     setWindows(account.windows)
+@@ -99,16 +108,36 @@ function SupportedQuotaPolicyPanel({ authIndex, provider }: { authIndex: string;
+   }
+   const save = async () => {
+     const thresholds: Record<string, number> = {}
+-    for (const [id, value] of Object.entries(draft)) {
+-      const minimum = parseMinimum(value)
++    const releaseBeforeResetMinutes: Record<string, number> = {}
++    for (const window of windows) {
++      const minimum = parseMinimum(draft[window.id] ?? '')
+       if (minimum === undefined) { setError('Enter a percentage from 0 to 100, or leave it blank.'); return }
+-      if (minimum !== null) thresholds[id] = minimum
++      if (minimum === null) continue
++      thresholds[window.id] = minimum
++
++      const release = releaseDraft[window.id]?.trim()
++      if (release && expectedRelease !== null) {
++        const minutes = Number(release)
++        const maximum = window.max_release_before_reset_minutes ?? 0
++        if (!/^\d+$/.test(release) || minutes < 1 || minutes > maximum) {
++          setError(`Enter 1–${maximum} whole minutes for ${window.label}, or leave the release blank.`)
++          return
++        }
++        releaseBeforeResetMinutes[window.id] = minutes
++      }
+     }
+     setPending(true); setError('')
+     try {
+       const response = await apiFetch(apiPath('/quota/policies'), {
+         method: 'PUT', headers: { 'Content-Type': 'application/json' },
+-        body: JSON.stringify({ auth_index: authIndex, provider, thresholds, expected_thresholds: expected, rebalance_settings: behavior, expected_rebalance_settings: expectedBehavior }),
++        body: JSON.stringify({
++          auth_index: authIndex, provider, thresholds, expected_thresholds: expected,
++          rebalance_settings: behavior, expected_rebalance_settings: expectedBehavior,
++          ...(expectedRelease === null ? {} : {
++            release_before_reset_minutes: releaseBeforeResetMinutes,
++            expected_release_before_reset_minutes: expectedRelease,
++          }),
++        }),
+       })
+       if (!response.ok) await parseApiError(response, 'Could not save quota policy. Reload and retry.')
+       await refresh(); setEditing(false)
+@@ -124,16 +153,41 @@ function SupportedQuotaPolicyPanel({ authIndex, provider }: { authIndex: string;
+       {!editing && <button type="button" onClick={begin}>Edit minimums</button>}
+     </div>
+     {data.error && <div role="alert">Live policy state unavailable</div>}
+-    {!editing && configured && <ul>{account.windows.filter(window => window.minimum_remaining_percent !== null).map(window => <li key={window.id}>
+-      {window.label}: minimum {window.minimum_remaining_percent}% · {window.remaining_percent === null ? 'Unknown' : `${window.remaining_percent.toFixed(1)}% remaining`}
+-      {window.excluded && <strong> · {policyReason(window.reason)}</strong>}
+-    </li>)}</ul>}
++    {!editing && configured && <ul>{account.windows.filter(window => window.minimum_remaining_percent !== null).map(window => {
++      const release = account.release_before_reset_minutes?.[window.id]
++      return <li key={window.id}>
++        {window.label}: minimum {window.minimum_remaining_percent}% · {window.remaining_percent === null ? 'Unknown' : `${window.remaining_percent.toFixed(1)}% remaining`}
++        {release && <> · Release ${release} min before reset</>}
++        {window.minimum_released && <strong> · Minimum released until reset</strong>}
++        {window.excluded && <strong> · {policyReason(window.reason)}</strong>}
++      </li>
++    })}</ul>}
+     {editing && <form onSubmit={event => { event.preventDefault(); void save() }}>
+       {!windows.length && <div role="status">No percentage windows observed</div>}
+-      {windows.map(window => <label className={styles.window} key={window.id}>
++      {windows.map(window => <div className={styles.windowEditor} key={window.id}>
+         <span>{window.label}<small>{window.remaining_percent === null ? 'Unknown quota' : `${window.remaining_percent.toFixed(1)}% remaining`}{window.reason ? ` · ${policyReason(window.reason)}` : ''}</small></span>
+-        <input aria-label={`Minimum remaining percentage: ${window.label}`} inputMode="decimal" type="number" min="0" max="100" step="any" placeholder="Off" value={draft[window.id] ?? ''} disabled={pending} onChange={event => setDraft({ ...draft, [window.id]: event.target.value })} />
+-      </label>)}
++        <div className={styles.windowFields}>
++          <label>
++            <span>Minimum (%)</span>
++            <input aria-label={`Minimum remaining percentage: ${window.label}`} inputMode="decimal" type="number" min="0" max="100" step="any" placeholder="Off" value={draft[window.id] ?? ''} disabled={pending} onChange={event => setDraft({ ...draft, [window.id]: event.target.value })} />
++          </label>
++          {expectedRelease !== null && (window.max_release_before_reset_minutes ?? 0) > 0 && <label>
++            <span>Release before reset (min)</span>
++            <input
++              aria-label={`Release before reset in minutes: ${window.label}`}
++              inputMode="numeric"
++              type="number"
++              min="1"
++              max={window.max_release_before_reset_minutes}
++              step="1"
++              placeholder="Off"
++              value={draft[window.id]?.trim() ? releaseDraft[window.id] ?? '' : ''}
++              disabled={pending || !draft[window.id]?.trim()}
++              onChange={event => setReleaseDraft({ ...releaseDraft, [window.id]: event.target.value })}
++            />
++          </label>}
++        </div>
++      </div>)}
+       <label className={styles.window}><span>Rebalance session affinity</span><input type="checkbox" checked={behavior.rebalance_sessions} disabled={pending} onChange={event => setBehavior({ ...behavior, rebalance_sessions: event.target.checked })} /></label>
+       <label className={styles.window}><span>Reconnect WebSockets when safe</span><input type="checkbox" checked={behavior.reconnect_websockets} disabled={pending || !behavior.rebalance_sessions} onChange={event => setBehavior({ ...behavior, reconnect_websockets: event.target.checked })} /></label>
+       {error && <div role="alert">{error}</div>}
+diff --git a/web/src/components/usage/credentials/test/QuotaPolicyPanel.test.tsx b/web/src/components/usage/credentials/test/QuotaPolicyPanel.test.tsx
+index a52c4cb..f71f3a1 100644
+--- a/web/src/components/usage/credentials/test/QuotaPolicyPanel.test.tsx
++++ b/web/src/components/usage/credentials/test/QuotaPolicyPanel.test.tsx
+@@ -9,9 +9,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
+ const live = vi.hoisted(() => ({ refresh: undefined as undefined | (() => Promise<unknown>), stop: vi.fn() }))
+ vi.mock('@/lib/live', () => ({ startLiveRefresh: (refresh: () => Promise<unknown>) => { live.refresh = refresh; void refresh(); return live.stop } }))
+ vi.mock('@/lib/api', () => ({ apiFetch: vi.fn(), apiPath: (value: string) => value }))
+-const account = { auth_index: 'a', provider: 'codex', manually_disabled: false, excluded: true, reason: 'minimum_reached', thresholds: { weekly: 10 }, windows: [
+-  { id: 'weekly', label: 'Weekly', minimum_remaining_percent: 10, remaining_percent: 10, excluded: true, reason: 'minimum_reached' },
+-  { id: '5h', label: '5-hour', minimum_remaining_percent: null, remaining_percent: 90, excluded: false, reason: '' },
++const account = { auth_index: 'a', provider: 'codex', manually_disabled: false, excluded: true, reason: 'minimum_reached', thresholds: { weekly: 10 }, release_before_reset_minutes: { weekly: 5 }, windows: [
++  { id: 'weekly', label: 'Weekly', minimum_remaining_percent: 10, max_release_before_reset_minutes: 10079, remaining_percent: 10, excluded: true, reason: 'minimum_reached' },
++  { id: '5h', label: '5-hour', minimum_remaining_percent: null, max_release_before_reset_minutes: 299, remaining_percent: 90, excluded: false, reason: '' },
+ ] }
+ afterEach(() => vi.clearAllMocks())
+ describe('Quota policy controls', () => {
+@@ -30,19 +30,28 @@ describe('Quota policy controls', () => {
+       expect(apiFetch).toHaveBeenCalledTimes(1)
+       expect(container.textContent).toContain('Excluded by quota policy')
+       await act(async () => container.querySelector<HTMLButtonElement>('button')!.click())
+-      expect(container.querySelectorAll('input[type="number"]')).toHaveLength(2)
++      expect(container.querySelectorAll('input[type="number"]')).toHaveLength(4)
++      const weeklyRelease = container.querySelector<HTMLInputElement>('[aria-label="Release before reset in minutes: Weekly"]')!
++      expect(weeklyRelease.value).toBe('5')
++      expect(container.querySelector<HTMLInputElement>('[aria-label="Release before reset in minutes: 5-hour"]')!.disabled).toBe(true)
++      await act(async () => {
++        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(weeklyRelease, '8')
++        weeklyRelease.dispatchEvent(new Event('input', { bubbles: true }))
++      })
++      expect(weeklyRelease.value).toBe('8')
+       const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+       expect(checkboxes[0].checked).toBe(true)
+       expect(checkboxes[1].checked).toBe(false)
+       await act(async () => checkboxes[1].click())
+       expect(container.querySelectorAll('form p')).toHaveLength(0)
+-      expect(container.querySelectorAll<HTMLInputElement>('input[type="number"]')[1].value).toBe('')
+-      vi.mocked(apiFetch).mockResolvedValue({ ok: true, json: async () => ({ items: [{ ...account, excluded: false, thresholds: {}, windows: account.windows.map(window => ({ ...window, minimum_remaining_percent: null })) }] }) } as Response)
++      expect(container.querySelector<HTMLInputElement>('[aria-label="Minimum remaining percentage: 5-hour"]')!.value).toBe('')
++      vi.mocked(apiFetch).mockResolvedValue({ ok: true, json: async () => ({ items: [{ ...account, excluded: false, thresholds: {}, release_before_reset_minutes: { weekly: 2 }, windows: account.windows.map(window => ({ ...window, minimum_remaining_percent: null })) }] }) } as Response)
+       await act(async () => { await live.refresh!() })
+       expect(container.querySelector<HTMLInputElement>('input')!.value).toBe('10')
++      expect(weeklyRelease.value).toBe('8')
+       await act(async () => container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+       const put = vi.mocked(apiFetch).mock.calls.find(([, options]) => options?.method === 'PUT')!
+-      expect(JSON.parse(put[1]!.body as string)).toEqual({ auth_index: 'a', provider: 'codex', thresholds: { weekly: 10 }, expected_thresholds: { weekly: 10 }, rebalance_settings: { rebalance_sessions: true, reconnect_websockets: true }, expected_rebalance_settings: { rebalance_sessions: true, reconnect_websockets: false } })
++      expect(JSON.parse(put[1]!.body as string)).toEqual({ auth_index: 'a', provider: 'codex', thresholds: { weekly: 10 }, expected_thresholds: { weekly: 10 }, release_before_reset_minutes: { weekly: 8 }, expected_release_before_reset_minutes: { weekly: 5 }, rebalance_settings: { rebalance_sessions: true, reconnect_websockets: true }, expected_rebalance_settings: { rebalance_sessions: true, reconnect_websockets: false } })
+     } finally { await act(async () => root.unmount()); container.remove() }
+     expect(live.stop).toHaveBeenCalledTimes(1)
+   })

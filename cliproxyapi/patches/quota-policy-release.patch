@@ -1,0 +1,540 @@
+diff --git a/internal/api/handlers/management/quota_policy.go b/internal/api/handlers/management/quota_policy.go
+index 9b058a5..193376f 100644
+--- a/internal/api/handlers/management/quota_policy.go
++++ b/internal/api/handlers/management/quota_policy.go
+@@ -30,12 +30,14 @@ func (h *Handler) GetQuotaPolicies(c *gin.Context) {
+ 
+ func (h *Handler) PutQuotaPolicy(c *gin.Context) {
+ 	var body struct {
+-		AuthIndex                 string                          `json:"auth_index"`
+-		Provider                  string                          `json:"provider"`
+-		Thresholds                map[string]*float64             `json:"thresholds"`
+-		Expected                  *map[string]float64             `json:"expected_thresholds"`
+-		RebalanceSettings         *quotatraffic.RebalanceSettings `json:"rebalance_settings"`
+-		ExpectedRebalanceSettings *quotatraffic.RebalanceSettings `json:"expected_rebalance_settings"`
++		AuthIndex                         string                          `json:"auth_index"`
++		Provider                          string                          `json:"provider"`
++		Thresholds                        map[string]*float64             `json:"thresholds"`
++		Expected                          *map[string]float64             `json:"expected_thresholds"`
++		RebalanceSettings                 *quotatraffic.RebalanceSettings `json:"rebalance_settings"`
++		ExpectedRebalanceSettings         *quotatraffic.RebalanceSettings `json:"expected_rebalance_settings"`
++		ReleaseBeforeResetMinutes         *map[string]int                 `json:"release_before_reset_minutes"`
++		ExpectedReleaseBeforeResetMinutes *map[string]int                 `json:"expected_release_before_reset_minutes"`
+ 	}
+ 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32768)
+ 	if c.ShouldBindJSON(&body) != nil || body.AuthIndex == "" || body.Thresholds == nil || body.Expected == nil || (body.RebalanceSettings != nil && body.ExpectedRebalanceSettings == nil) {
+@@ -59,15 +61,22 @@ func (h *Handler) PutQuotaPolicy(c *gin.Context) {
+ 				}
+ 				values[id] = *n
+ 			}
+-			if err := quotatraffic.RoutingPolicies.CompareAndSetWithRebalance(a.Index, a.Provider, values, *body.Expected, body.RebalanceSettings, body.ExpectedRebalanceSettings); err != nil {
+-				if errors.Is(err, quotatraffic.ErrPolicyChanged) {
+-					c.JSON(http.StatusConflict, gin.H{"error": "quota policy changed; reload and retry"})
+-					return
+-				}
++			err := quotatraffic.RoutingPolicies.Save(a.Index, a.Provider, quotatraffic.PolicyEdit{
++				Thresholds: values, ExpectedThresholds: body.Expected,
++				RebalanceSettings: body.RebalanceSettings, ExpectedRebalanceSettings: body.ExpectedRebalanceSettings,
++				ReleaseBeforeResetMinutes:         body.ReleaseBeforeResetMinutes,
++				ExpectedReleaseBeforeResetMinutes: body.ExpectedReleaseBeforeResetMinutes,
++			})
++			switch {
++			case errors.Is(err, quotatraffic.ErrInvalidResetRelease):
++				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++			case errors.Is(err, quotatraffic.ErrPolicyChanged):
++				c.JSON(http.StatusConflict, gin.H{"error": "quota policy changed; reload and retry"})
++			case err != nil:
+ 				c.JSON(http.StatusInternalServerError, gin.H{"error": "quota policy could not be persisted"})
+-				return
++			default:
++				c.JSON(http.StatusOK, quotaPolicyState(a))
+ 			}
+-			c.JSON(http.StatusOK, quotaPolicyState(a))
+ 			return
+ 		}
+ 	}
+diff --git a/internal/quotatraffic/policy.go b/internal/quotatraffic/policy.go
+index f3e8ff6..a126ebf 100644
+--- a/internal/quotatraffic/policy.go
++++ b/internal/quotatraffic/policy.go
+@@ -4,10 +4,10 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 	"math"
+ 	"os"
+ 	"path/filepath"
+-	"reflect"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -20,15 +20,17 @@ import (
+ const PolicyMaxAge = 15 * time.Minute
+ 
+ type WindowPolicy struct {
+-	ID         string    `json:"id"`
+-	Label      string    `json:"label"`
+-	Minimum    *float64  `json:"minimum_remaining_percent"`
+-	Remaining  *float64  `json:"remaining_percent"`
+-	ObservedAt time.Time `json:"observed_at"`
+-	ResetAt    time.Time `json:"reset_at"`
+-	Source     string    `json:"source"`
+-	Excluded   bool      `json:"excluded"`
+-	Reason     string    `json:"reason"`
++	ID                           string    `json:"id"`
++	Label                        string    `json:"label"`
++	Minimum                      *float64  `json:"minimum_remaining_percent"`
++	Remaining                    *float64  `json:"remaining_percent"`
++	ObservedAt                   time.Time `json:"observed_at"`
++	ResetAt                      time.Time `json:"reset_at"`
++	Source                       string    `json:"source"`
++	Excluded                     bool      `json:"excluded"`
++	Reason                       string    `json:"reason"`
++	MinimumReleased              bool      `json:"minimum_released,omitempty"`
++	MaxReleaseBeforeResetMinutes int       `json:"max_release_before_reset_minutes"`
+ }
+ 
+ type RebalanceSettings struct {
+@@ -39,27 +41,30 @@ type RebalanceSettings struct {
+ func DefaultRebalanceSettings() RebalanceSettings { return RebalanceSettings{RebalanceSessions: true} }
+ 
+ type policyFile struct {
+-	Version           int                           `json:"version"`
+-	Policies          map[string]map[string]float64 `json:"policies"`
+-	RebalanceSettings map[string]RebalanceSettings  `json:"rebalance_settings"`
++	Version                   int                           `json:"version"`
++	Policies                  map[string]map[string]float64 `json:"policies"`
++	RebalanceSettings         map[string]RebalanceSettings  `json:"rebalance_settings"`
++	ReleaseBeforeResetMinutes map[string]map[string]int     `json:"release_before_reset_minutes,omitempty"`
+ }
+ 
+ type PolicyState struct {
+-	RebalanceSettings RebalanceSettings  `json:"rebalance_settings"`
+-	AuthIndex         string             `json:"auth_index"`
+-	Provider          string             `json:"provider"`
+-	ManuallyDisabled  bool               `json:"manually_disabled"`
+-	Thresholds        map[string]float64 `json:"thresholds"`
+-	Windows           []WindowPolicy     `json:"windows"`
+-	Excluded          bool               `json:"excluded"`
+-	Reason            string             `json:"reason"`
++	RebalanceSettings         RebalanceSettings  `json:"rebalance_settings"`
++	AuthIndex                 string             `json:"auth_index"`
++	Provider                  string             `json:"provider"`
++	ManuallyDisabled          bool               `json:"manually_disabled"`
++	Thresholds                map[string]float64 `json:"thresholds"`
++	ReleaseBeforeResetMinutes map[string]int     `json:"release_before_reset_minutes"`
++	Windows                   []WindowPolicy     `json:"windows"`
++	Excluded                  bool               `json:"excluded"`
++	Reason                    string             `json:"reason"`
+ }
+ 
+ type PolicyStore struct {
+-	mu       sync.RWMutex
+-	path     string
+-	settings map[string]map[string]float64
+-	behavior map[string]RebalanceSettings
++	mu            sync.RWMutex
++	path          string
++	settings      map[string]map[string]float64
++	behavior      map[string]RebalanceSettings
++	resetReleases map[string]map[string]int
+ }
+ 
+ // Settings belong to CPA so every consumer, retry and pinned transport sees the
+@@ -67,7 +72,11 @@ type PolicyStore struct {
+ var RoutingPolicies = NewPolicyStore()
+ 
+ func NewPolicyStore() *PolicyStore {
+-	return &PolicyStore{settings: map[string]map[string]float64{}, behavior: map[string]RebalanceSettings{}}
++	return &PolicyStore{
++		settings:      map[string]map[string]float64{},
++		behavior:      map[string]RebalanceSettings{},
++		resetReleases: map[string]map[string]int{},
++	}
+ }
+ func policyKey(index, provider string) string { return provider + ":" + index }
+ 
+@@ -91,6 +100,7 @@ func (s *PolicyStore) Load(filename string) error {
+ 	data, err := os.ReadFile(filename)
+ 	settings := map[string]map[string]float64{}
+ 	behavior := map[string]RebalanceSettings{}
++	resetReleases := map[string]map[string]int{}
+ 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+ 		return fmt.Errorf("read quota policy file: %w", err)
+ 	}
+@@ -105,6 +115,9 @@ func (s *PolicyStore) Load(filename string) error {
+ 				return errors.New("invalid quota policy file")
+ 			}
+ 			settings, behavior = file.Policies, file.RebalanceSettings
++			if file.ReleaseBeforeResetMinutes != nil {
++				resetReleases = file.ReleaseBeforeResetMinutes
++			}
+ 		} else if json.Unmarshal(data, &settings) != nil {
+ 			return errors.New("invalid quota policy file")
+ 		}
+@@ -124,7 +137,13 @@ func (s *PolicyStore) Load(filename string) error {
+ 			return errors.New("invalid quota policy file")
+ 		}
+ 	}
++	for key, release := range resetReleases {
++		if len(release) == 0 || !validResetReleases(release, settings[key]) {
++			return errors.New("invalid quota policy file")
++		}
++	}
+ 	s.behavior = behavior
++	s.resetReleases = resetReleases
+ 	s.path = filename
+ 	s.settings = settings
+ 	return nil
+@@ -152,59 +171,84 @@ func (s *PolicyStore) rebalanceSettingsLocked(key string) RebalanceSettings {
+ 	return DefaultRebalanceSettings()
+ }
+ 
+-// Set commits to disk before publishing to readers. Failed persistence keeps the
+-// old policy active; replacing one account never overwrites another's settings.
+-var ErrPolicyChanged = errors.New("quota policy changed")
++type PolicyEdit struct {
++	Thresholds                        map[string]float64
++	ExpectedThresholds                *map[string]float64
++	RebalanceSettings                 *RebalanceSettings
++	ExpectedRebalanceSettings         *RebalanceSettings
++	ReleaseBeforeResetMinutes         *map[string]int
++	ExpectedReleaseBeforeResetMinutes *map[string]int
++}
++
++var (
++	ErrPolicyChanged       = errors.New("quota policy changed")
++	ErrInvalidResetRelease = errors.New("release timing requires a minimum and a positive whole number of minutes shorter than the quota period")
++)
+ 
+ func (s *PolicyStore) Set(index, provider string, values map[string]float64) error {
+-	return s.set(index, provider, values, nil, nil, nil)
++	return s.Save(index, provider, PolicyEdit{Thresholds: values})
+ }
+ func (s *PolicyStore) CompareAndSet(index, provider string, values, expected map[string]float64) error {
+-	return s.set(index, provider, values, &expected, nil, nil)
++	return s.CompareAndSetWithRebalance(index, provider, values, expected, nil, nil)
+ }
+ func (s *PolicyStore) CompareAndSetWithRebalance(index, provider string, values, expected map[string]float64, behavior, expectedBehavior *RebalanceSettings) error {
+-	if behavior != nil && expectedBehavior == nil {
+-		return errors.New("expected rebalance settings required")
+-	}
+-	return s.set(index, provider, values, &expected, behavior, expectedBehavior)
++	return s.Save(index, provider, PolicyEdit{
++		Thresholds: values, ExpectedThresholds: &expected,
++		RebalanceSettings: behavior, ExpectedRebalanceSettings: expectedBehavior,
++	})
+ }
+-func (s *PolicyStore) set(index, provider string, values map[string]float64, expected *map[string]float64, behavior, expectedBehavior *RebalanceSettings) error {
+-	if index == "" || (provider != "codex" && provider != "claude") || !validThresholds(values) {
++
++// Save commits all settings to disk before publishing them to readers.
++func (s *PolicyStore) Save(index, provider string, edit PolicyEdit) error {
++	if index == "" || (provider != "codex" && provider != "claude") || !validThresholds(edit.Thresholds) {
+ 		return errors.New("invalid quota policy")
+ 	}
++	if edit.RebalanceSettings != nil && edit.ExpectedRebalanceSettings == nil {
++		return errors.New("expected rebalance settings required")
++	}
++	if (edit.ReleaseBeforeResetMinutes == nil) != (edit.ExpectedReleaseBeforeResetMinutes == nil) ||
++		(edit.ReleaseBeforeResetMinutes != nil && !validResetReleases(*edit.ReleaseBeforeResetMinutes, edit.Thresholds)) {
++		return ErrInvalidResetRelease
++	}
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	if expected != nil {
+-		current := s.settings[policyKey(index, provider)]
+-		if len(current) != 0 || len(*expected) != 0 {
+-			if !reflect.DeepEqual(current, *expected) {
+-				return ErrPolicyChanged
+-			}
+-		}
+-	}
+-	if expectedBehavior != nil && s.rebalanceSettingsLocked(policyKey(index, provider)) != *expectedBehavior {
++	key := policyKey(index, provider)
++	if edit.ExpectedThresholds != nil && !maps.Equal(s.settings[key], *edit.ExpectedThresholds) {
+ 		return ErrPolicyChanged
+ 	}
+-	nextBehavior := make(map[string]RebalanceSettings, len(s.behavior)+1)
+-	for k, v := range s.behavior {
+-		nextBehavior[k] = v
++	if edit.ExpectedRebalanceSettings != nil && s.rebalanceSettingsLocked(key) != *edit.ExpectedRebalanceSettings {
++		return ErrPolicyChanged
+ 	}
+-	if behavior != nil {
+-		nextBehavior[policyKey(index, provider)] = *behavior
++	if edit.ExpectedReleaseBeforeResetMinutes != nil && !maps.Equal(s.resetReleases[key], *edit.ExpectedReleaseBeforeResetMinutes) {
++		return ErrPolicyChanged
+ 	}
+-	next := make(map[string]map[string]float64, len(s.settings)+1)
+-	for k, v := range s.settings {
+-		next[k] = v
++	nextBehavior := maps.Clone(s.behavior)
++	if edit.RebalanceSettings != nil {
++		nextBehavior[key] = *edit.RebalanceSettings
+ 	}
+-	key := policyKey(index, provider)
+-	if len(values) == 0 {
++	next := maps.Clone(s.settings)
++	if len(edit.Thresholds) == 0 {
+ 		delete(next, key)
+ 	} else {
+-		copied := map[string]float64{}
+-		for k, v := range values {
+-			copied[k] = v
++		next[key] = maps.Clone(edit.Thresholds)
++	}
++
++	// Older editors omit release timing. Preserve it for minimums they retain.
++	release := s.resetReleases[key]
++	if edit.ReleaseBeforeResetMinutes != nil {
++		release = *edit.ReleaseBeforeResetMinutes
++	}
++	retainedRelease := make(map[string]int, len(release))
++	for id, minutes := range release {
++		if _, retained := edit.Thresholds[id]; retained {
++			retainedRelease[id] = minutes
+ 		}
+-		next[key] = copied
++	}
++	nextResetReleases := maps.Clone(s.resetReleases)
++	if len(retainedRelease) == 0 {
++		delete(nextResetReleases, key)
++	} else {
++		nextResetReleases[key] = retainedRelease
+ 	}
+ 	if len(next) > 4096 || len(nextBehavior) > 4096 {
+ 		return errors.New("too many quota policies")
+@@ -212,7 +256,9 @@ func (s *PolicyStore) set(index, provider string, values map[string]float64, exp
+ 	if s.path == "" {
+ 		return errors.New("quota policy persistence is unavailable")
+ 	}
+-	data, err := json.MarshalIndent(policyFile{Version: 2, Policies: next, RebalanceSettings: nextBehavior}, "", "  ")
++	data, err := json.MarshalIndent(policyFile{
++		Version: 2, Policies: next, RebalanceSettings: nextBehavior, ReleaseBeforeResetMinutes: nextResetReleases,
++	}, "", "  ")
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -240,6 +286,7 @@ func (s *PolicyStore) set(index, provider string, values map[string]float64, exp
+ 	}
+ 	s.settings = next
+ 	s.behavior = nextBehavior
++	s.resetReleases = nextResetReleases
+ 	live.Default.Publish("quota")
+ 	return nil
+ }
+@@ -316,8 +363,18 @@ func observationWindow(o Observation) (WindowPolicy, bool) {
+ // All configured windows protect the whole account, including additional/model
+ // limits: this intentionally needs no guessing about provider model aliases.
+ func (s *PolicyStore) State(index, provider string, now time.Time) PolicyState {
+-	thresholds := s.Thresholds(index, provider)
+-	state := PolicyState{RebalanceSettings: s.RebalanceSettings(index, provider), AuthIndex: index, Provider: provider, Thresholds: thresholds, Windows: []WindowPolicy{}}
++	thresholds := map[string]float64{}
++	release := map[string]int{}
++	key := policyKey(index, provider)
++	s.mu.RLock()
++	maps.Copy(thresholds, s.settings[key])
++	maps.Copy(release, s.resetReleases[key])
++	behavior := s.rebalanceSettingsLocked(key)
++	s.mu.RUnlock()
++	state := PolicyState{
++		RebalanceSettings: behavior, AuthIndex: index, Provider: provider,
++		Thresholds: thresholds, ReleaseBeforeResetMinutes: release, Windows: []WindowPolicy{},
++	}
+ 	windows := map[string]WindowPolicy{}
+ 	for _, o := range Read(map[string]bool{index: true}) {
+ 		if o.Provider == provider {
+@@ -343,6 +400,7 @@ func (s *PolicyStore) State(index, provider string, now time.Time) PolicyState {
+ 	sort.Strings(ids)
+ 	for _, id := range ids {
+ 		w := windows[id]
++		w.MaxReleaseBeforeResetMinutes = maximumReleaseMinutes(id)
+ 		if w.Minimum != nil {
+ 			switch {
+ 			case w.Remaining == nil || w.ObservedAt.IsZero():
+@@ -353,6 +411,11 @@ func (s *PolicyStore) State(index, provider string, now time.Time) PolicyState {
+ 				w.Reason = "awaiting_reset_observation"
+ 			case now.Sub(w.ObservedAt) > PolicyMaxAge:
+ 				w.Reason = "quota_stale"
++			case w.isInResetRelease(release[id], now):
++				w.MinimumReleased = true
++				if *w.Remaining <= 0 {
++					w.Reason = "quota_exhausted"
++				}
+ 			case *w.Remaining <= *w.Minimum+1e-9: // tolerate subtraction roundoff at a fractional boundary
+ 				w.Reason = "minimum_reached"
+ 			}
+diff --git a/internal/quotatraffic/policy_reset_release.go b/internal/quotatraffic/policy_reset_release.go
+new file mode 100644
+index 0000000..30401e4
+--- /dev/null
++++ b/internal/quotatraffic/policy_reset_release.go
+@@ -0,0 +1,41 @@
++package quotatraffic
++
++import (
++	"strconv"
++	"strings"
++	"time"
++)
++
++const maximumUnknownReleaseMinutes = 365 * 24 * 60
++
++func maximumReleaseMinutes(windowID string) int {
++	switch windowID {
++	case "claude-5h":
++		return 5*60 - 1
++	case "claude-7d", "claude-7d-opus", "claude-7d-sonnet":
++		return 7*24*60 - 1
++	}
++	if separator := strings.LastIndexByte(windowID, '@'); separator >= 0 {
++		if minutes, err := strconv.Atoi(windowID[separator+1:]); err == nil && minutes > 0 {
++			return min(minutes-1, maximumUnknownReleaseMinutes)
++		}
++	}
++	return maximumUnknownReleaseMinutes
++}
++
++func validResetReleases(releases map[string]int, thresholds map[string]float64) bool {
++	if len(releases) > len(thresholds) {
++		return false
++	}
++	for id, minutes := range releases {
++		if _, hasMinimum := thresholds[id]; !hasMinimum || minutes <= 0 || minutes > maximumReleaseMinutes(id) {
++			return false
++		}
++	}
++	return true
++}
++
++func (w WindowPolicy) isInResetRelease(minutes int, now time.Time) bool {
++	return minutes > 0 && !w.ObservedAt.After(now) &&
++		w.ResetAt.After(now) && w.ResetAt.Sub(now) <= time.Duration(minutes)*time.Minute
++}
+diff --git a/internal/quotatraffic/policy_reset_release_test.go b/internal/quotatraffic/policy_reset_release_test.go
+new file mode 100644
+index 0000000..1e117be
+--- /dev/null
++++ b/internal/quotatraffic/policy_reset_release_test.go
+@@ -0,0 +1,119 @@
++package quotatraffic
++
++import (
++	"errors"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"testing"
++	"time"
++)
++
++func TestQuotaPolicyReleasesOnlyTheConfiguredMinimumBeforeReset(t *testing.T) {
++	store := NewPolicyStore()
++	if err := store.Load(filepath.Join(t.TempDir(), "policies.json")); err != nil {
++		t.Fatal(err)
++	}
++	account := t.Name()
++	const shortWindow = "x-codex-primary@300"
++	const weekly = "x-codex-secondary@10080"
++	reset := time.Now().Truncate(time.Second)
++	observed := reset.Add(-10 * time.Minute)
++	capture := func(at time.Time, used, weeklyUsed, resetAt string) {
++		Capture(account, "codex", http.Header{
++			"X-Codex-Primary-Used-Percent": {used}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-At": {resetAt},
++			"X-Codex-Secondary-Used-Percent": {weeklyUsed}, "X-Codex-Secondary-Window-Minutes": {"10080"},
++		}, at, "api_response_headers")
++	}
++	capture(observed, "95", "80", strconv.FormatInt(reset.Unix(), 10))
++	thresholds := map[string]float64{shortWindow: 10, weekly: 15}
++	releases := map[string]int{shortWindow: 5}
++	empty := map[string]int{}
++	if err := store.Save(account, "codex", PolicyEdit{
++		Thresholds: thresholds, ReleaseBeforeResetMinutes: &releases, ExpectedReleaseBeforeResetMinutes: &empty,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	start := reset.Add(-5 * time.Minute)
++	for _, test := range []struct {
++		name     string
++		at       time.Time
++		released bool
++		reason   string
++	}{
++		{"before", start.Add(-time.Nanosecond), false, "minimum_reached"},
++		{"first instant", start, true, ""},
++		{"last instant", reset.Add(-time.Nanosecond), true, ""},
++		{"at reset", reset, false, "awaiting_reset_observation"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			state := store.State(account, "codex", test.at)
++			if state.Excluded != (test.reason != "") || state.Reason != test.reason || state.Windows[0].MinimumReleased != test.released {
++				t.Fatalf("unexpected policy: %+v", state)
++			}
++		})
++	}
++	capture(observed.Add(time.Second), "95", "90", strconv.FormatInt(reset.Unix(), 10))
++	if state := store.State(account, "codex", start); !state.Excluded || state.Windows[1].Reason != "minimum_reached" {
++		t.Fatalf("weekly minimum was bypassed: %+v", state)
++	}
++	capture(observed.Add(2*time.Second), "100", "80", strconv.FormatInt(reset.Unix(), 10))
++	if state := store.State(account, "codex", start); !state.Excluded || state.Windows[0].Reason != "quota_exhausted" {
++		t.Fatalf("exhausted window was admitted: %+v", state)
++	}
++	capture(observed.Add(3*time.Second), "95", "80", strconv.FormatInt(reset.Add(time.Hour).Unix(), 10))
++	if state := store.State(account, "codex", reset.Add(56*time.Minute)); state.Reason != "quota_stale" || state.Windows[0].MinimumReleased {
++		t.Fatalf("stale quota was released: %+v", state)
++	}
++	capture(observed.Add(4*time.Second), "95", "80", "")
++	if state := store.State(account, "codex", start); state.Reason != "minimum_reached" || state.Windows[0].MinimumReleased {
++		t.Fatalf("quota without a reset was released: %+v", state)
++	}
++}
++
++func TestQuotaPolicyResetReleasePersistsAndConflictsWithStaleEdits(t *testing.T) {
++	filename := filepath.Join(t.TempDir(), "policies.json")
++	if err := os.WriteFile(filename, []byte(`{"version":2,"policies":{"codex:account":{"x-codex-primary@300":10}},"rebalance_settings":{}}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	store := NewPolicyStore()
++	if err := store.Load(filename); err != nil {
++		t.Fatal(err)
++	}
++	const window = "x-codex-primary@300"
++	thresholds := map[string]float64{window: 10}
++	empty := map[string]int{}
++	for _, invalid := range []map[string]int{{window: 0}, {window: -1}, {window: 300}, {"other": 5}} {
++		if err := store.Save("account", "codex", PolicyEdit{
++			Thresholds: thresholds, ReleaseBeforeResetMinutes: &invalid, ExpectedReleaseBeforeResetMinutes: &empty,
++		}); !errors.Is(err, ErrInvalidResetRelease) {
++			t.Fatalf("accepted invalid release %v: %v", invalid, err)
++		}
++	}
++	release := map[string]int{window: 5}
++	edit := PolicyEdit{Thresholds: thresholds, ReleaseBeforeResetMinutes: &release, ExpectedReleaseBeforeResetMinutes: &empty}
++	if err := store.Save("account", "codex", edit); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.Save("account", "codex", edit); !errors.Is(err, ErrPolicyChanged) {
++		t.Fatalf("expected release-only conflict, got %v", err)
++	}
++	if err := store.CompareAndSet("account", "codex", map[string]float64{window: 4}, thresholds); err != nil {
++		t.Fatal(err)
++	}
++	reopened := NewPolicyStore()
++	if err := reopened.Load(filename); err != nil {
++		t.Fatal(err)
++	}
++	state := reopened.State("account", "codex", time.Now())
++	if state.ReleaseBeforeResetMinutes[window] != 5 || state.Thresholds[window] != 4 {
++		t.Fatalf("old editor or restart lost settings: %+v", state)
++	}
++	if err := reopened.Set("account", "codex", nil); err != nil {
++		t.Fatal(err)
++	}
++	if state := reopened.State("account", "codex", time.Now()); len(state.ReleaseBeforeResetMinutes) != 0 {
++		t.Fatalf("orphaned release: %+v", state)
++	}
++}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.15
+
+- Add optional quota warm-up per Codex credential. Keeper sends a short request when the shortest reported quota window is idle and tracks the next check across restarts. Requires CLIProxyAPI add-on 0.1.35 or later.
+- Let admins release each routing minimum a configurable number of minutes before its window resets.
+
 ## 0.2.14
 
 - Move Auto-reset once to the left side of each Codex credential card’s bottom bar.

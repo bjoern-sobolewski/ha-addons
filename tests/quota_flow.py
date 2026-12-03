@@ -60,6 +60,10 @@ def main():
    assert sorted(round(a['rows'][0]['remaining_percent']) for a in view() if a['rows'])==[29,83]
    assert request(private+'/v8/management/live')[0]==401
    assert request(api+'/v8/management/live',admin)[0]==404
+   warmup_request={'auth_index':'synthetic-missing','account_id':'synthetic-account'}
+   assert request(private+'/v8/management/quota/warm-up',body=warmup_request)[0]==401
+   assert request(api+'/v8/management/quota/warm-up',admin,warmup_request)[0]==404
+   assert request(gateway+'/test-quota/api/v1/quota/warm-ups',opener=ro)[0]==404
    assert request(gateway+'/test-quota/api/v1/live')[0]==401
    for method in ('POST','PUT','DELETE'):
     assert request(gateway+'/test-quota/api/v1/live',method=method,body={})[0]==404
@@ -110,6 +114,8 @@ def main():
    lanro=__import__('urllib.request',fromlist=['build_opener']).build_opener(__import__('urllib.request',fromlist=['HTTPCookieProcessor']).HTTPCookieProcessor(http.cookiejar.CookieJar()))
    assert request(keeper+'/api/v1/auth/read-only-login',headers,{'password':readonly},lanro)[0]==204
    assert request(keeper+'/api/v1/quota/refresh',headers,{'auth_indexes':['anything']},lanro)[0]==403
+   assert request(keeper+'/api/v1/quota/warm-ups',opener=lanro)[0]==403
+   assert request(keeper+'/api/v1/quota/warm-ups/synthetic-missing',headers,{'enabled':True,'revision':0},lanro,'PUT')[0]==403
    assert request(keeper+'/api/v1/usage/provider-quota',opener=lanro)[0]==403
    status,_=request(api+'/v1/responses',auth,{**body('b'),'instructions':'__fail_fixture__'})
    assert status>=400

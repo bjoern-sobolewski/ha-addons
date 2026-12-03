@@ -65,6 +65,12 @@ RUN git apply --check /tmp/model-whitelist.patch && git apply /tmp/model-whiteli
 COPY patches/cpa-upstream-compatibility.patch /tmp/cpa-upstream-compatibility.patch
 RUN git apply --check /tmp/cpa-upstream-compatibility.patch && git apply /tmp/cpa-upstream-compatibility.patch
 
+COPY patches/quota-warmup.patch /tmp/quota-warmup.patch
+RUN git apply --check /tmp/quota-warmup.patch && git apply /tmp/quota-warmup.patch
+
+COPY patches/quota-policy-release.patch /tmp/quota-policy-release.patch
+RUN git apply --check /tmp/quota-policy-release.patch && git apply /tmp/quota-policy-release.patch
+
 FROM golang:1.26-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -78,7 +84,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build go test ./internal/redisqueu
 RUN --mount=type=cache,target=/root/.cache/go-build go test ./sdk/api/handlers/openai
 RUN --mount=type=cache,target=/root/.cache/go-build go test ./internal/api ./sdk/api/handlers -run 'TestManagementV8|TestRoutingActivity'
 RUN --mount=type=cache,target=/root/.cache/go-build go test ./sdk/cliproxy -run TestAccountWhitelistModelRegistration
-RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=1 go build -buildvcs=false -ldflags="-s -w -X main.Version=8.0.72-ha.18" -o /out/CLIProxyAPI ./cmd/server
+RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=1 go build -buildvcs=false -ldflags="-s -w -X main.Version=8.0.72-ha.19" -o /out/CLIProxyAPI ./cmd/server
 FROM alpine:3.20 AS panel-source
 RUN apk add --no-cache git
 WORKDIR /src
@@ -120,7 +126,7 @@ COPY run.sh bootstrap.py nginx.conf /opt/ha/
 RUN chmod 755 /opt/ha/run.sh
 WORKDIR /data
 EXPOSE 8080 8317
-ARG BUILD_VERSION=0.1.34
+ARG BUILD_VERSION=0.1.35
 LABEL io.hass.name="CLIProxyAPI" io.hass.type="addon" io.hass.arch="aarch64|amd64" io.hass.version="${BUILD_VERSION}"
 ENTRYPOINT ["/opt/ha/run.sh"]
 CMD []

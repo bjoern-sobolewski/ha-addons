@@ -310,6 +310,14 @@ Account quotas and resets stay separate because plans can have different
 allowances. Retained archived requests are included. This admin-only view does
 not change the restricted client-key or read-only reporting scope.
 
+## Codex quota warm-up
+
+Open **Credentials** in the Keeper administrator dashboard and select **Quota warm-up** on a Codex account card. It is off by default. Once enabled, Keeper sends a small text request when the shortest reported main quota window is idle. If the account has both a 5-hour and a weekly window, Keeper uses the 5-hour window. A weekly-only account follows its weekly window.
+
+Keeper looks for due credentials once a minute and checks the provider before sending. If regular traffic has already started the window, Keeper waits for the reported reset. If a main quota window is exhausted or quota information is unavailable, Keeper waits and checks again. Each warm-up uses a small amount of quota on that credential. The card shows the result and the next check time on hover. The setting persists across restarts and runs with the dashboard closed. Select **Stop warm-up** to cancel future attempts.
+
+This feature requires CLIProxyAPI add-on **0.1.35** or later and a Codex OAuth credential with a known account ID. CPA uses an eligible text model on that account. If a request may have been accepted but its result is unknown, Keeper waits a full window before considering another attempt.
+
 ## One-shot Codex quota reset
 
 In the LAN Keeper administrator dashboard, use **Auto-reset once** on the left side of a Codex account’s **Credentials** card footer. The setting is off by default and applies to the main weekly quota. Keeper checks the quota when you arm it, and an already exhausted window can trigger immediately. After that, Keeper watches its existing traffic and scheduled quota updates. Opening the page is unnecessary once the account is armed.
@@ -319,6 +327,8 @@ At confirmed exhaustion, Keeper checks current reset availability and asks CLIPr
 ## Optional quota routing minimums
 
 In the LAN Keeper administrator dashboard, open an account’s **Quota routing → Edit minimums**. Set an independent minimum remaining percentage for each observed Codex or Claude window. Blank turns that window off; zero stops at exhaustion. Settings apply to the whole account, including model-specific and reserve windows. Any configured window at or below its minimum excludes the account from new requests.
+
+Set **Release before reset (min)** next to a minimum to let requests use that window’s reserved quota near its reset. For example, enter **5** on a 5-hour window to release its minimum for the final five minutes. Leave the field blank to enforce the minimum throughout the window. The release requires a fresh observation with a future reset and remaining quota. Other windows can still block routing. At reset, the release ends and the minimum applies again once fresh quota arrives. The field requires CLIProxyAPI add-on **0.1.35** or later.
 
 CPA saves settings in `/data/quota-policies.json`, independently of Keeper. Manual disable and priorities retain their existing meaning. Configured unknown windows, observations older than fifteen minutes, or passed resets exclude the account until a fresh observation arrives through existing traffic or scheduled/manual quota refresh. Restart retains settings but clears traffic observations, so configured accounts initially remain excluded. No new provider polling or probes are added.
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.16
+
+- Let admins schedule a one-time Codex quota reset time by starting the shortest quota window with a warm-up request. Automatic warm-ups resume after the scheduled attempt or a missed target.
+- Move warm-up and auto-reset settings into compact credential footer icons with status tooltips.
+
 ## 0.2.15
 
 - Add optional quota warm-up per Codex credential. Keeper sends a short request when the shortest reported quota window is idle and tracks the next check across restarts. Requires CLIProxyAPI add-on 0.1.35 or later.

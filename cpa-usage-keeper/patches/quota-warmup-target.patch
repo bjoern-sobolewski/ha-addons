@@ -1,0 +1,1059 @@
+diff --git a/internal/api/quota_warmup.go b/internal/api/quota_warmup.go
+index 6ee0fba..b7fbc9c 100644
+--- a/internal/api/quota_warmup.go
++++ b/internal/api/quota_warmup.go
+@@ -13,7 +13,7 @@ import (
+ 
+ type quotaWarmupProvider interface {
+ 	ListQuotaWarmups(context.Context) ([]entities.QuotaWarmup, error)
+-	SetQuotaWarmup(context.Context, string, int64, bool) (entities.QuotaWarmup, error)
++	SetQuotaWarmup(context.Context, string, int64, quota.WarmupSettings) (entities.QuotaWarmup, error)
+ }
+ 
+ func registerQuotaWarmupRoutes(router gin.IRoutes, provider quotaWarmupProvider) {
+@@ -27,16 +27,20 @@ func registerQuotaWarmupRoutes(router gin.IRoutes, provider quotaWarmupProvider)
+ 	})
+ 	router.PUT("/quota/warm-ups/:auth_index", func(c *gin.Context) {
+ 		var request struct {
+-			Enabled  *bool  `json:"enabled" binding:"required"`
+-			Revision *int64 `json:"revision" binding:"required"`
++			Enabled         *bool  `json:"enabled" binding:"required"`
++			Revision        *int64 `json:"revision" binding:"required"`
++			TargetResetUnix int64  `json:"target_reset_unix"`
+ 		}
+ 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
+ 		if err := c.ShouldBindJSON(&request); err != nil {
+ 			c.JSON(http.StatusBadRequest, gin.H{"error": "enabled and revision are required"})
+ 			return
+ 		}
+-		state, err := provider.SetQuotaWarmup(c.Request.Context(), c.Param("auth_index"), *request.Revision, *request.Enabled)
++		settings := quota.WarmupSettings{Enabled: *request.Enabled, TargetResetUnix: request.TargetResetUnix}
++		state, err := provider.SetQuotaWarmup(c.Request.Context(), c.Param("auth_index"), *request.Revision, settings)
+ 		switch {
++		case errors.Is(err, quota.ErrQuotaWarmupTarget):
++			c.JSON(http.StatusBadRequest, gin.H{"error": "target reset must be a future date and time and warm-up must be enabled"})
+ 		case errors.Is(err, quota.ErrValidation), errors.Is(err, quota.ErrUnsupportedType):
+ 			c.JSON(http.StatusBadRequest, gin.H{"error": "warm-up requires an enabled Codex credential with a known account ID"})
+ 		case errors.Is(err, quota.ErrNotFound):
+diff --git a/internal/entities/quota_warmup.go b/internal/entities/quota_warmup.go
+index e3a2bf2..953b898 100644
+--- a/internal/entities/quota_warmup.go
++++ b/internal/entities/quota_warmup.go
+@@ -10,6 +10,8 @@ type QuotaWarmup struct {
+ 	Status          string `gorm:"size:32" json:"status"`
+ 	NextCheckUnix   int64  `gorm:"index:idx_quota_warmups_due,priority:2" json:"next_check_unix,omitempty"`
+ 	WindowSeconds   int64  `json:"window_seconds,omitempty"`
++	TargetResetUnix int64  `gorm:"not null;default:0" json:"target_reset_unix,omitempty"`
++	MissedResetUnix int64  `gorm:"not null;default:0" json:"missed_reset_unix,omitempty"`
+ 	AttemptHoldUnix int64  `json:"-"`
+ 	ProjectedReset  int64  `json:"-"`
+ }
+diff --git a/internal/quota/warmup.go b/internal/quota/warmup.go
+index 0a8499b..6f28d60 100644
+--- a/internal/quota/warmup.go
++++ b/internal/quota/warmup.go
+@@ -21,6 +21,12 @@ const (
+ )
+ 
+ var ErrQuotaWarmupConflict = errors.New("quota warm-up state changed")
++var ErrQuotaWarmupTarget = errors.New("invalid warm-up target reset")
++
++type WarmupSettings struct {
++	Enabled         bool
++	TargetResetUnix int64
++}
+ 
+ type codexQuotaWarmer interface {
+ 	readUsage(context.Context, entities.UsageIdentity) (*CodexUsagePayload, error)
+@@ -37,23 +43,29 @@ func (s *Service) ListQuotaWarmups(ctx context.Context) ([]entities.QuotaWarmup,
+ 	return states, err
+ }
+ 
+-func (s *Service) SetQuotaWarmup(ctx context.Context, authIndex string, revision int64, enabled bool) (entities.QuotaWarmup, error) {
++func (s *Service) SetQuotaWarmup(ctx context.Context, authIndex string, revision int64, settings WarmupSettings) (entities.QuotaWarmup, error) {
+ 	var state entities.QuotaWarmup
+ 	authIndex = strings.TrimSpace(authIndex)
+ 	if authIndex == "" || len(authIndex) > 191 || revision < 0 {
+ 		return state, ErrValidation
+ 	}
++	if target := settings.TargetResetUnix; target != 0 &&
++		(!settings.Enabled || target <= time.Now().Unix() || target > maxWarmupTargetUnix) {
++		return state, ErrQuotaWarmupTarget
++	}
+ 	db := s.quotaWarmupDB(ctx)
+ 	if err := db.Where("auth_index = ?", authIndex).Limit(1).Find(&state).Error; err != nil {
+ 		return state, err
+ 	}
+-	if state.Revision != revision || state.Enabled == enabled {
++	if state.Revision != revision ||
++		(state.Enabled == settings.Enabled && state.TargetResetUnix == settings.TargetResetUnix && state.MissedResetUnix == 0) {
+ 		return state, ErrQuotaWarmupConflict
+ 	}
+ 	next := state
+-	next.AuthIndex, next.Enabled, next.Revision = authIndex, enabled, revision+1
++	next.AuthIndex, next.Enabled, next.Revision = authIndex, settings.Enabled, revision+1
++	next.TargetResetUnix, next.MissedResetUnix = settings.TargetResetUnix, 0
+ 	next.Status, next.NextCheckUnix, next.ProjectedReset = "off", 0, 0
+-	if enabled {
++	if next.Enabled {
+ 		identity, handler, err := s.codexQuotaCredential(ctx, authIndex)
+ 		if err != nil {
+ 			return state, err
+@@ -63,10 +75,17 @@ func (s *Service) SetQuotaWarmup(ctx context.Context, authIndex string, revision
+ 			return state, ErrUnsupportedType
+ 		}
+ 		if next.IdentityID != identity.ID || next.AccountID != accountID {
++			if state.Enabled {
++				return state, ErrQuotaWarmupConflict
++			}
+ 			next.AttemptHoldUnix, next.WindowSeconds = 0, 0
+ 		}
+ 		next.IdentityID, next.AccountID = identity.ID, accountID
+ 		next.Status, next.NextCheckUnix = "scheduled", next.AttemptHoldUnix
++		if next.TargetResetUnix != 0 {
++			// Check fresh quota before scheduling around the target and any active hold.
++			next.NextCheckUnix = 0
++		}
+ 	}
+ 	if revision == 0 {
+ 		if err := checkWarmupWrite(db.Clauses(clause.OnConflict{DoNothing: true}).Create(&next)); err != nil {
+@@ -90,7 +109,8 @@ func checkWarmupWrite(result *gorm.DB) error {
+ 
+ func (s *Service) saveWarmup(ctx context.Context, current, next entities.QuotaWarmup) error {
+ 	write := s.quotaWarmupDB(ctx).Where("auth_index = ? AND revision = ?", current.AuthIndex, current.Revision).
+-		Select("identity_id", "account_id", "enabled", "revision", "status", "next_check_unix", "window_seconds", "attempt_hold_unix", "projected_reset").
++		Select("identity_id", "account_id", "enabled", "revision", "status", "next_check_unix", "window_seconds",
++			"attempt_hold_unix", "projected_reset", "target_reset_unix", "missed_reset_unix").
+ 		Updates(&next)
+ 	if err := checkWarmupWrite(write); err != nil {
+ 		return err
+@@ -115,6 +135,7 @@ func (s *Service) RunQuotaWarmup(ctx context.Context) {
+ }
+ 
+ func (s *Service) runDueWarmups(ctx context.Context, now time.Time) error {
++	scanStarted := time.Now()
+ 	var due []entities.QuotaWarmup
+ 	if err := s.quotaWarmupDB(ctx).Where("enabled = ? AND next_check_unix <= ?", true, now.Unix()).Find(&due).Error; err != nil {
+ 		return err
+@@ -123,7 +144,7 @@ func (s *Service) runDueWarmups(ctx context.Context, now time.Time) error {
+ 		if ctx.Err() != nil {
+ 			return ctx.Err()
+ 		}
+-		if err := s.processQuotaWarmup(ctx, state, now); err != nil && !errors.Is(err, ErrQuotaWarmupConflict) {
++		if err := s.processQuotaWarmup(ctx, state, now.Add(time.Since(scanStarted))); err != nil && !errors.Is(err, ErrQuotaWarmupConflict) {
+ 			logrus.WithError(err).Warn("could not update a quota warm-up")
+ 		}
+ 	}
+@@ -131,6 +152,7 @@ func (s *Service) runDueWarmups(ctx context.Context, now time.Time) error {
+ }
+ 
+ func (s *Service) processQuotaWarmup(ctx context.Context, state entities.QuotaWarmup, now time.Time) error {
++	checkStarted := time.Now()
+ 	if !s.beginReset(state.AuthIndex) {
+ 		return nil
+ 	}
+@@ -138,45 +160,51 @@ func (s *Service) processQuotaWarmup(ctx context.Context, state entities.QuotaWa
+ 
+ 	next := state
+ 	next.Revision++
+-	next.Status, next.NextCheckUnix = "quota_unavailable", now.Add(warmupRetryInterval).Unix()
+ 	identity, handler, err := s.codexQuotaCredential(ctx, state.AuthIndex)
+ 	switch {
+ 	case errors.Is(err, ErrNotFound) || (err == nil && (identity.ID != state.IdentityID || optionalAccountID(identity.AccountID) != state.AccountID)):
+ 		next.Enabled, next.Status, next.NextCheckUnix = false, "account_changed", 0
++		next.TargetResetUnix = 0
+ 		return s.saveWarmup(ctx, state, next)
+-	case errors.Is(err, ErrUnsupportedType):
+-		next.Status = "credential_unavailable"
+-		return s.saveWarmup(ctx, state, next)
+-	case err != nil:
++	case err != nil && !errors.Is(err, ErrUnsupportedType):
+ 		return err
+ 	}
+ 	warmer, ok := handler.(codexQuotaWarmer)
+-	if !ok {
+-		return s.saveWarmup(ctx, state, next)
+-	}
+ 	attemptCtx, cancel := context.WithTimeout(ctx, warmupAttemptTimeout)
+ 	defer cancel()
+-	probeCtx := apicall.WithQuotaSource(attemptCtx, string(RefreshSourceScheduled))
+-	usage, err := warmer.readUsage(probeCtx, identity)
+-	if err != nil || usage == nil {
+-		next.ProjectedReset = 0
+-		return s.saveWarmup(ctx, state, next)
++	var limit *CodexRateLimitInfo
++	if err == nil && ok {
++		probeCtx := apicall.WithQuotaSource(attemptCtx, string(RefreshSourceScheduled))
++		if usage, readErr := warmer.readUsage(probeCtx, identity); readErr == nil && usage != nil {
++			limit = usage.RateLimit
++		}
+ 	}
+ 
+-	schedule := planQuotaWarmup(usage.RateLimit, now, state.ProjectedReset)
++	now = now.Add(time.Since(checkStarted))
++	schedule := planQuotaWarmup(limit, now, state.ProjectedReset)
++	if errors.Is(err, ErrUnsupportedType) {
++		schedule.status = "credential_unavailable"
++	}
++	if schedule.windowSeconds == 0 {
++		schedule.windowSeconds = state.WindowSeconds
++	}
++	schedule = schedule.withTarget(now, state.TargetResetUnix, state.AttemptHoldUnix)
+ 	next.Status, next.ProjectedReset = schedule.status, schedule.projectedReset
+-	next.NextCheckUnix = max(schedule.nextCheckUnix, state.AttemptHoldUnix)
+-	if schedule.windowSeconds > 0 {
+-		next.WindowSeconds = schedule.windowSeconds
++	next.NextCheckUnix, next.WindowSeconds = schedule.nextCheckUnix, schedule.windowSeconds
++	if schedule.missedTarget {
++		next.MissedResetUnix, next.TargetResetUnix = state.TargetResetUnix, 0
+ 	}
+-	if !schedule.shouldSend || now.Unix() < state.AttemptHoldUnix {
++	if !schedule.shouldSend {
+ 		return s.saveWarmup(ctx, state, next)
+ 	}
+ 
+ 	// Claim before dispatch. A crash or lost response leaves the full-window hold
+ 	// in place, so a restart or a toggle cannot repeat a possibly accepted request.
+ 	next.Status = "unconfirmed"
+-	next.AttemptHoldUnix = time.Now().Unix() + schedule.windowSeconds
++	if schedule.isTargetAttempt {
++		next.TargetResetUnix = 0
++	}
++	next.AttemptHoldUnix = now.Unix() + schedule.windowSeconds
+ 	next.NextCheckUnix = next.AttemptHoldUnix
+ 	if err := s.saveWarmup(attemptCtx, state, next); err != nil {
+ 		return err
+diff --git a/internal/quota/warmup_schedule.go b/internal/quota/warmup_schedule.go
+index 89b5dcc..13639ff 100644
+--- a/internal/quota/warmup_schedule.go
++++ b/internal/quota/warmup_schedule.go
+@@ -8,15 +8,66 @@ import (
+ const (
+ 	warmupRetryInterval      = 5 * time.Minute
+ 	warmupProjectionInterval = time.Minute
++	warmupTargetGraceSeconds = int64(2 * time.Minute / time.Second)
+ 	maxWarmupWindowSeconds   = 31 * 24 * 60 * 60
++	maxWarmupTargetUnix      = 253402300799 // 9999-12-31 23:59:59 UTC
+ )
+ 
+ type warmupSchedule struct {
+-	windowSeconds  int64
+-	nextCheckUnix  int64
+-	projectedReset int64
+-	status         string
+-	shouldSend     bool
++	windowSeconds   int64
++	nextCheckUnix   int64
++	projectedReset  int64
++	status          string
++	shouldSend      bool
++	isTargetAttempt bool
++	missedTarget    bool
++}
++
++func (schedule warmupSchedule) withTarget(now time.Time, targetResetUnix, attemptHoldUnix int64) warmupSchedule {
++	nowUnix := now.Unix()
++	schedule.shouldSend = schedule.shouldSend && nowUnix >= attemptHoldUnix
++	schedule.nextCheckUnix = max(schedule.nextCheckUnix, attemptHoldUnix)
++	if targetResetUnix == 0 {
++		return schedule
++	}
++	if schedule.windowSeconds == 0 {
++		schedule.missedTarget = nowUnix >= targetResetUnix
++		if !schedule.missedTarget {
++			schedule.nextCheckUnix = min(schedule.nextCheckUnix, targetResetUnix)
++		}
++		return schedule
++	}
++
++	startUnix := targetResetUnix - schedule.windowSeconds
++	lastStartUnix := min(startUnix+warmupTargetGraceSeconds, targetResetUnix-1)
++	if nowUnix > lastStartUnix {
++		schedule.missedTarget = true
++		return schedule
++	}
++	if nowUnix >= startUnix {
++		schedule.isTargetAttempt = schedule.shouldSend
++		if !schedule.shouldSend {
++			schedule.nextCheckUnix = min(schedule.nextCheckUnix, now.Add(warmupWorkerInterval).Unix(), lastStartUnix+1)
++		}
++		return schedule
++	}
++
++	// A normal warm-up can run if its full window fits before the planned start.
++	// Leave room for the request to reach the provider before the timer starts.
++	canFitWindow := now.Add(warmupAttemptTimeout).Unix()+schedule.windowSeconds <= startUnix
++	if schedule.shouldSend && !canFitWindow {
++		schedule.shouldSend = false
++		schedule.status = "target_waiting"
++		schedule.nextCheckUnix = startUnix
++	}
++	// Read just before the target so a moving provider estimate can be compared
++	// with the reading at dispatch time.
++	nextTargetCheckUnix := startUnix
++	if preflightUnix := startUnix - int64(warmupProjectionInterval/time.Second); nowUnix < preflightUnix {
++		nextTargetCheckUnix = preflightUnix
++	}
++	schedule.nextCheckUnix = min(schedule.nextCheckUnix, nextTargetCheckUnix)
++	return schedule
+ }
+ 
+ func planQuotaWarmup(limit *CodexRateLimitInfo, now time.Time, previousProjection int64) warmupSchedule {
+@@ -82,6 +133,7 @@ func planQuotaWarmup(limit *CodexRateLimitInfo, now time.Time, previousProjectio
+ 			projectionShift := time.Duration(resetUnix-previousProjection) * time.Second
+ 			if previousProjection != 0 && projectionShift >= warmupProjectionInterval/2 && projectionShift <= 3*warmupProjectionInterval {
+ 				schedule.shouldSend = true
++				schedule.projectedReset = resetUnix
+ 			} else if previousProjection == 0 || resetUnix != previousProjection {
+ 				schedule.projectedReset = resetUnix
+ 				schedule.nextCheckUnix = now.Add(warmupProjectionInterval).Unix()
+diff --git a/internal/quota/warmup_test.go b/internal/quota/warmup_test.go
+index f6c903e..c7b1bbb 100644
+--- a/internal/quota/warmup_test.go
++++ b/internal/quota/warmup_test.go
+@@ -110,7 +110,7 @@ func TestQuotaWarmupPersistsDispatchHoldAndRejectsCredentialReplacement(t *testi
+ 	if err := service.runDueWarmups(ctx, now); err != nil || warmer.sent != 0 {
+ 		t.Fatalf("default-off worker sent %d requests (%v)", warmer.sent, err)
+ 	}
+-	state, err := service.SetQuotaWarmup(ctx, index, 0, true)
++	state, err := service.SetQuotaWarmup(ctx, index, 0, WarmupSettings{Enabled: true})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -128,11 +128,11 @@ func TestQuotaWarmupPersistsDispatchHoldAndRejectsCredentialReplacement(t *testi
+ 	if err := service.processQuotaWarmup(ctx, state, now); !errors.Is(err, ErrQuotaWarmupConflict) || warmer.sent != 1 {
+ 		t.Fatalf("stale worker sent %d requests (%v)", warmer.sent, err)
+ 	}
+-	off, err := service.SetQuotaWarmup(ctx, index, states[0].Revision, false)
++	off, err := service.SetQuotaWarmup(ctx, index, states[0].Revision, WarmupSettings{})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	on, err := service.SetQuotaWarmup(ctx, index, off.Revision, true)
++	on, err := service.SetQuotaWarmup(ctx, index, off.Revision, WarmupSettings{Enabled: true})
+ 	if err != nil || on.NextCheckUnix != hold {
+ 		t.Fatalf("toggle lost hold: %+v (%v)", on, err)
+ 	}
+@@ -160,12 +160,12 @@ func TestQuotaWarmupCancellationWinsBeforeDispatch(t *testing.T) {
+ 	if err := db.Model(&entities.UsageIdentity{}).Where("identity = ?", index).Update("account_id", "account-one").Error; err != nil {
+ 		t.Fatal(err)
+ 	}
+-	state, err := service.SetQuotaWarmup(ctx, index, 0, true)
++	state, err := service.SetQuotaWarmup(ctx, index, 0, WarmupSettings{Enabled: true})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	warmer.beforeRead = func() {
+-		if _, err := service.SetQuotaWarmup(ctx, index, state.Revision, false); err != nil {
++		if _, err := service.SetQuotaWarmup(ctx, index, state.Revision, WarmupSettings{}); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 	}
+@@ -173,3 +173,87 @@ func TestQuotaWarmupCancellationWinsBeforeDispatch(t *testing.T) {
+ 		t.Fatalf("disabled warm-up dispatched %d times (%v)", warmer.sent, err)
+ 	}
+ }
++
++func TestQuotaWarmupTargetsOneResetThenResumes(t *testing.T) {
++	ctx := context.Background()
++	start := time.Now().Truncate(time.Minute).Add(12 * time.Hour)
++	target := start.Unix() + quotaWindowFiveHourSeconds
++	warmer := &quotaWarmupFixture{}
++	service, db, index := autoResetFixture(t, &warmer.autoResetProviderFixture)
++	service.registry = NewProviderRegistry(map[string]ProviderHandler{"codex": warmer})
++	if err := db.Model(&entities.UsageIdentity{}).Where("identity = ?", index).Update("account_id", "account-one").Error; err != nil {
++		t.Fatal(err)
++	}
++
++	enabled, err := service.SetQuotaWarmup(ctx, index, 0, WarmupSettings{Enabled: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	targeted, err := service.SetQuotaWarmup(ctx, index, enabled.Revision, WarmupSettings{Enabled: true, TargetResetUnix: target})
++	if err != nil || targeted.TargetResetUnix != target || !targeted.Enabled {
++		t.Fatalf("editing active warm-up failed: %+v (%v)", targeted, err)
++	}
++	if _, err := service.SetQuotaWarmup(ctx, index, enabled.Revision, WarmupSettings{}); !errors.Is(err, ErrQuotaWarmupConflict) {
++		t.Fatalf("stale edit was accepted: %v", err)
++	}
++
++	run := func(now time.Time, resetAfter int64) entities.QuotaWarmup {
++		t.Helper()
++		warmer.window = warmupWindow(quotaWindowFiveHourSeconds, resetAfter, 0, now)
++		if err := service.runDueWarmups(ctx, now); err != nil {
++			t.Fatal(err)
++		}
++		states, err := service.ListQuotaWarmups(ctx)
++		if err != nil || len(states) != 1 {
++			t.Fatalf("loading warm-up state: %+v (%v)", states, err)
++		}
++		return states[0]
++	}
++
++	early := run(start.Add(-6*time.Hour), 0)
++	if warmer.sent != 1 || early.TargetResetUnix != target {
++		t.Fatalf("earlier automatic warm-up failed or consumed target: %+v (%d sends)", early, warmer.sent)
++	}
++	held := run(start.Add(-time.Hour), 0)
++	if warmer.sent != 1 || held.Status != "target_waiting" || held.NextCheckUnix != start.Add(-time.Minute).Unix() {
++		t.Fatalf("warm-up overlapped the planned start: %+v (%d sends)", held, warmer.sent)
++	}
++	run(start.Add(-time.Minute), quotaWindowFiveHourSeconds)
++	warmer.loseResponse = true
++	attempted := run(start, quotaWindowFiveHourSeconds)
++	if warmer.sent != 2 || attempted.TargetResetUnix != 0 || !attempted.Enabled ||
++		attempted.Status != "unconfirmed" || attempted.NextCheckUnix != target {
++		t.Fatalf("target attempt was not consumed and held: %+v (%d sends)", attempted, warmer.sent)
++	}
++	run(start.Add(time.Minute), 0)
++	if warmer.sent != 2 {
++		t.Fatalf("target attempt replayed: %d sends", warmer.sent)
++	}
++	warmer.loseResponse = false
++	resumed := run(time.Unix(target, 0), 0)
++	if warmer.sent != 3 || !resumed.Enabled || resumed.TargetResetUnix != 0 || resumed.Status != "sent" {
++		t.Fatalf("automatic warm-up did not resume: %+v (%d sends)", resumed, warmer.sent)
++	}
++}
++
++func TestQuotaWarmupTargetHonorsActiveWindowAndReportsMiss(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	allowed := true
++	window := warmupWindow(quotaWindowFiveHourSeconds, 3*60, 10, now)
++	limit := &CodexRateLimitInfo{Allowed: &allowed, PrimaryWindow: window}
++	target := now.Unix() + quotaWindowFiveHourSeconds
++	atStart := planQuotaWarmup(limit, now, 0).withTarget(now, target, 0)
++	if atStart.shouldSend || atStart.missedTarget || atStart.nextCheckUnix != now.Add(time.Minute).Unix() {
++		t.Fatalf("busy credential was not deferred: %+v", atStart)
++	}
++	late := now.Add(3 * time.Minute)
++	atMiss := planQuotaWarmup(limit, late, 0).withTarget(late, target, 0)
++	if atMiss.shouldSend || !atMiss.missedTarget {
++		t.Fatalf("target was not missed: %+v", atMiss)
++	}
++	window.ResetAt, window.ResetAfterSeconds, window.UsedPercent = late.Unix(), 0, 0
++	automatic := planQuotaWarmup(limit, late, 0).withTarget(late, target, 0)
++	if !automatic.shouldSend || !automatic.missedTarget || automatic.isTargetAttempt {
++		t.Fatalf("missed target prevented automatic warm-up: %+v", automatic)
++	}
++}
+diff --git a/internal/repository/migration/20261204_quota_warmup_target.go b/internal/repository/migration/20261204_quota_warmup_target.go
+new file mode 100644
+index 0000000..c8eb75f
+--- /dev/null
++++ b/internal/repository/migration/20261204_quota_warmup_target.go
+@@ -0,0 +1,18 @@
++package migration
++
++import (
++	"cpa-usage-keeper/internal/entities"
++
++	"gorm.io/gorm"
++)
++
++func addQuotaWarmupTarget(tx *gorm.DB) error {
++	for _, column := range []string{"TargetResetUnix", "MissedResetUnix"} {
++		if !tx.Migrator().HasColumn(&entities.QuotaWarmup{}, column) {
++			if err := tx.Migrator().AddColumn(&entities.QuotaWarmup{}, column); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
+diff --git a/internal/repository/migration/migration.go b/internal/repository/migration/migration.go
+index 42c63a2..de2cee9 100644
+--- a/internal/repository/migration/migration.go
++++ b/internal/repository/migration/migration.go
+@@ -330,6 +330,7 @@ func orderedMigrations() []databaseMigration {
+ 		{version: migrationAddPromptPreviews, run: addPromptPreviewsMigration},
+ 		{version: "20261126_quota_auto_resets", run: createQuotaAutoResets},
+ 		{version: "20261203_quota_warmups", run: createQuotaWarmups},
++		{version: "20261204_quota_warmup_target", run: addQuotaWarmupTarget},
+ 	}
+ }
+ 
+diff --git a/internal/repository/migration/test/migration_test.go b/internal/repository/migration/test/migration_test.go
+index 1016957..0194b30 100644
+--- a/internal/repository/migration/test/migration_test.go
++++ b/internal/repository/migration/test/migration_test.go
+@@ -106,6 +106,7 @@ func TestOrderedMigrationsPreservesExecutionOrder(t *testing.T) {
+ 		"20261108_prompt_previews",
+ 		"20261126_quota_auto_resets",
+ 		"20261203_quota_warmups",
++		"20261204_quota_warmup_target",
+ 	}
+ 	assertStringSlicesEqual(t, want, got)
+ }
+diff --git a/web/src/components/usage/credentials/CredentialSections.module.scss b/web/src/components/usage/credentials/CredentialSections.module.scss
+index 2a963fd..275be7b 100644
+--- a/web/src/components/usage/credentials/CredentialSections.module.scss
++++ b/web/src/components/usage/credentials/CredentialSections.module.scss
+@@ -1564,21 +1564,9 @@ $credential-health-tooltip-border-width: 1px;
+ }
+ 
+ .credentialQuotaActions {
+-  display: grid;
+-  gap: 4px;
+-  min-width: 0;
+-}
+-
+-.credentialAutoReset,
+-.credentialQuotaAction {
+   display: flex;
+   align-items: center;
+-  flex-wrap: wrap;
+-  gap: 4px 8px;
+-  min-width: 0;
+-  overflow-wrap: anywhere;
+-  color: var(--text-secondary);
+-  font-size: 0.8rem;
++  gap: 4px;
+ }
+ 
+ .credentialCardActions {
+@@ -1622,6 +1610,44 @@ $credential-health-tooltip-border-width: 1px;
+   }
+ }
+ 
++.credentialQuotaAutomationButton {
++  position: relative;
++
++  &[data-tone]::after {
++    position: absolute;
++    top: 4px;
++    right: 4px;
++    width: 7px;
++    height: 7px;
++    border: 1px solid var(--bg-primary);
++    border-radius: 50%;
++    background: var(--success-color);
++    content: '';
++  }
++
++  &[data-tone='scheduled']::after {
++    background: var(--primary-color);
++  }
++
++  &[data-tone='complete']::after {
++    border-color: var(--success-color);
++    background: var(--bg-primary);
++  }
++
++  &[data-tone='attention']::after {
++    background: var(--warning-color);
++  }
++}
++
++.quotaAutomationSettings {
++  display: grid;
++  gap: 12px;
++
++  p, .quotaAutomationField {
++    margin: 0;
++  }
++}
++
+ .credentialCardActions .credentialQuotaResetTooltip {
+   top: auto;
+   right: 0;
+diff --git a/web/src/components/usage/credentials/CredentialsSection.tsx b/web/src/components/usage/credentials/CredentialsSection.tsx
+index 6ea2307..9a055ff 100644
+--- a/web/src/components/usage/credentials/CredentialsSection.tsx
++++ b/web/src/components/usage/credentials/CredentialsSection.tsx
+@@ -372,6 +372,7 @@ export function CredentialsSection({ reportingOnly = false, rows, timeZone, tota
+                   authIndex={row.identity.identity}
+                   displayName={row.displayName}
+                   disabled={row.identity.disabled === true}
++                  quota={row.quota}
+                   warmups={warmups}
+                 />
+               </div>
+diff --git a/web/src/components/usage/credentials/QuotaAutoResetControl.tsx b/web/src/components/usage/credentials/QuotaAutoResetControl.tsx
+index 64c3b6b..835b752 100644
+--- a/web/src/components/usage/credentials/QuotaAutoResetControl.tsx
++++ b/web/src/components/usage/credentials/QuotaAutoResetControl.tsx
+@@ -1,11 +1,13 @@
+ import { useCallback, useEffect, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ import { Button } from '@/components/ui/Button'
++import { IconHistory } from '@/components/ui/icons'
+ import { Modal } from '@/components/ui/Modal'
+ import { accountActionError } from '@/lib/accountErrors'
+ import { apiFetch, apiPath, parseApiError } from '@/lib/api'
+ import { startLiveRefresh } from '@/lib/live'
+ import styles from './CredentialSections.module.scss'
++import { QuotaAutomationButton } from './QuotaAutomationButton'
+ 
+ type AutoResetStatus =
+   | 'armed'
+@@ -76,20 +78,27 @@ interface AutoResetControlProps {
+ 
+ export function QuotaAutoResetControl({ authIndex, displayName, disabled, autoResets }: AutoResetControlProps) {
+   const { t } = useTranslation()
+-  const [confirmRevision, setConfirmRevision] = useState<number | null>(null)
++  const [settings, setSettings] = useState<{ revision?: number } | null>(null)
+   const [saving, setSaving] = useState(false)
+   const [error, setError] = useState('')
+   const state = autoResets.states?.[authIndex]
+   const revision = state?.revision ?? 0
+   const armed = state?.status === 'armed'
+   const running = state?.status === 'running'
++  const title = t('usage_stats.credentials_auto_reset_button')
++  const status = autoResets.loadError
++    ? t('usage_stats.credentials_auto_reset_load_failed')
++    : t(`usage_stats.credentials_auto_reset_${autoResets.states ? (state?.status ?? 'off') : 'loading'}`)
++  const needsAttention = autoResets.loadError ||
++    (state && !['armed', 'running', 'cancelled', 'reset'].includes(state.status))
++  const tone = needsAttention ? 'attention' : running ? 'scheduled' : armed ? 'active' : state?.status === 'reset' ? 'complete' : undefined
+ 
+   const save = async (nextArmed: boolean, expectedRevision: number) => {
+     setSaving(true)
+     setError('')
+     try {
+       await autoResets.setArmed(authIndex, expectedRevision, nextArmed)
+-      setConfirmRevision(null)
++      setSettings(null)
+     } catch (caught) {
+       setError(accountActionError(caught, t('usage_stats.credentials_auto_reset_save_failed')))
+     } finally {
+@@ -98,43 +107,39 @@ export function QuotaAutoResetControl({ authIndex, displayName, disabled, autoRe
+   }
+ 
+   return (
+-    <div className={styles.credentialAutoReset}>
+-      <Button
+-        type="button"
+-        size="sm"
+-        variant="ghost"
+-        disabled={saving || running || !autoResets.states || (!armed && disabled)}
+-        onClick={() => {
+-          if (armed) void save(false, revision)
+-          else { setError(''); setConfirmRevision(revision) }
+-        }}
++    <>
++      <QuotaAutomationButton
++        label={title}
++        details={[status]}
++        tone={tone}
++        onClick={() => { setError(''); setSettings({ revision: autoResets.states ? revision : undefined }) }}
+       >
+-        {t(armed ? 'usage_stats.credentials_auto_reset_cancel' : 'usage_stats.credentials_auto_reset_button')}
+-      </Button>
+-      {state && <span role="status">{t(`usage_stats.credentials_auto_reset_${state.status}`)}</span>}
+-      {!autoResets.states && autoResets.loadError && <span role="status">{t('usage_stats.credentials_auto_reset_load_failed')}</span>}
+-      {error && confirmRevision === null && <span role="alert">{error}</span>}
++        <IconHistory size={16} aria-hidden="true" />
++      </QuotaAutomationButton>
+       <Modal
+-        open={confirmRevision !== null}
+-        title={t('usage_stats.credentials_auto_reset_button')}
+-        onClose={() => setConfirmRevision(null)}
++        open={settings !== null}
++        title={title}
++        onClose={() => setSettings(null)}
+         closeDisabled={saving}
+         footer={
+           <>
+-            <Button variant="secondary" disabled={saving} onClick={() => setConfirmRevision(null)}>{t('common.cancel')}</Button>
++            <Button variant="secondary" disabled={saving} onClick={() => setSettings(null)}>{t('common.close')}</Button>
+             <Button
+               loading={saving}
+-              disabled={disabled || confirmRevision !== revision}
+-              onClick={() => { if (confirmRevision !== null) void save(true, confirmRevision) }}
++              disabled={!autoResets.states || running || (!armed && disabled) || (settings?.revision ?? revision) !== revision}
++              onClick={() => void save(!armed, settings?.revision ?? revision)}
+             >
+-              {t('usage_stats.credentials_auto_reset_arm')}
++              {t(armed ? 'usage_stats.credentials_auto_reset_cancel' : 'usage_stats.credentials_auto_reset_arm')}
+             </Button>
+           </>
+         }
+       >
+-        <p>{t('usage_stats.credentials_auto_reset_confirm', { name: displayName })}</p>
+-        {error && <p role="alert">{error}</p>}
++        <div className={styles.quotaAutomationSettings}>
++          <p role="status">{status}</p>
++          <p>{t('usage_stats.credentials_auto_reset_confirm', { name: displayName })}</p>
++          {error && <p role="alert">{error}</p>}
++        </div>
+       </Modal>
+-    </div>
++    </>
+   )
+ }
+diff --git a/web/src/components/usage/credentials/QuotaAutomationButton.tsx b/web/src/components/usage/credentials/QuotaAutomationButton.tsx
+new file mode 100644
+index 0000000..d9bdb62
+--- /dev/null
++++ b/web/src/components/usage/credentials/QuotaAutomationButton.tsx
+@@ -0,0 +1,25 @@
++import type { PropsWithChildren } from 'react'
++import styles from './CredentialSections.module.scss'
++
++interface QuotaAutomationButtonProps {
++  label: string
++  details: string[]
++  tone?: 'active' | 'scheduled' | 'complete' | 'attention'
++  onClick: () => void
++}
++
++export function QuotaAutomationButton({ label, details, tone, onClick, children }: PropsWithChildren<QuotaAutomationButtonProps>) {
++  return (
++    <button
++      type="button"
++      className={`${styles.credentialCardActionButton} ${styles.credentialQuotaAutomationButton}`}
++      aria-haspopup="dialog"
++      aria-label={`${label} · ${details[0]}`}
++      title={[label, ...details].join('\n')}
++      data-tone={tone}
++      onClick={onClick}
++    >
++      {children}
++    </button>
++  )
++}
+diff --git a/web/src/components/usage/credentials/QuotaWarmupControl.tsx b/web/src/components/usage/credentials/QuotaWarmupControl.tsx
+index 9f467a6..800a8da 100644
+--- a/web/src/components/usage/credentials/QuotaWarmupControl.tsx
++++ b/web/src/components/usage/credentials/QuotaWarmupControl.tsx
+@@ -1,12 +1,18 @@
+ import { useCallback, useEffect, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ import { Button } from '@/components/ui/Button'
++import { IconTimer } from '@/components/ui/icons'
++import { Input } from '@/components/ui/Input'
+ import { Modal } from '@/components/ui/Modal'
+ import { accountActionError } from '@/lib/accountErrors'
+ import { apiFetch, apiPath, parseApiError } from '@/lib/api'
+ import { startLiveRefresh } from '@/lib/live'
+-import { formatBrowserDateTime } from '@/utils/browserDateTime'
++import type { UsageQuotaRow } from '@/lib/types'
++import { browserTimeZone, formatBrowserDateTime } from '@/utils/browserDateTime'
+ import styles from './CredentialSections.module.scss'
++import { QuotaAutomationButton } from './QuotaAutomationButton'
++
++type WarmupMode = 'off' | 'automatic' | 'target'
+ 
+ interface WarmupState {
+   auth_index: string
+@@ -14,6 +20,9 @@ interface WarmupState {
+   revision: number
+   status: string
+   next_check_unix?: number
++  window_seconds?: number
++  target_reset_unix?: number
++  missed_reset_unix?: number
+ }
+ 
+ export function useQuotaWarmups(enabled: boolean) {
+@@ -46,45 +55,91 @@ export function useQuotaWarmups(enabled: boolean) {
+     }, ['quota_warmup', 'clock'])
+   }, [enabled, merge])
+ 
+-  const setEnabled = async (authIndex: string, revision: number, next: boolean) => {
++  const saveSettings = async (authIndex: string, revision: number, enabled: boolean, targetResetUnix: number) => {
+     const response = await apiFetch(apiPath(`/quota/warm-ups/${encodeURIComponent(authIndex)}`), {
+       method: 'PUT',
+       headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ enabled: next, revision }),
++      body: JSON.stringify({ enabled, revision, target_reset_unix: targetResetUnix }),
+     })
+     if (!response.ok) await parseApiError(response, 'Could not save quota warm-up')
+     merge([await response.json() as WarmupState])
+   }
+ 
+-  return { states, loadError, setEnabled }
++  return { states, loadError, saveSettings }
+ }
+ 
+ interface QuotaWarmupControlProps {
+   authIndex: string
+   displayName: string
+   disabled?: boolean
++  quota: UsageQuotaRow[]
+   warmups: ReturnType<typeof useQuotaWarmups>
+ }
+ 
+-export function QuotaWarmupControl({ authIndex, displayName, disabled, warmups }: QuotaWarmupControlProps) {
++function localDateTimeValue(timestamp: number): string {
++  const date = new Date(timestamp)
++  return new Date(timestamp - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
++}
++
++const formatScheduleTime = (unix: number) => formatBrowserDateTime(unix * 1000, { dateStyle: 'medium', timeStyle: 'short' })
++
++export function QuotaWarmupControl({ authIndex, displayName, disabled, quota, warmups }: QuotaWarmupControlProps) {
+   const { t } = useTranslation()
+-  const [confirmationOpen, setConfirmationOpen] = useState(false)
++  const [settingsOpen, setSettingsOpen] = useState(false)
++  const [draft, setDraft] = useState<{ mode: WarmupMode; targetDateTime: string } | null>(null)
+   const [saving, setSaving] = useState(false)
+   const [error, setError] = useState('')
+   const state = warmups.states?.[authIndex]
+-  const enabled = state?.enabled === true
+-  const nextCheck = state?.next_check_unix
+-  const status = state && state.status !== 'off' ? t(`usage_stats.credentials_warmup_${state.status}`) : ''
+-  const nextCheckText = nextCheck ? t('usage_stats.credentials_warmup_next_check', {
+-    time: formatBrowserDateTime(nextCheck * 1000),
+-  }) : undefined
++  const savedTarget = state?.target_reset_unix ?? 0
++  const savedMode = state?.enabled ? (savedTarget ? 'target' : 'automatic') : 'off'
++  const savedDateTime = savedTarget ? localDateTimeValue(savedTarget * 1000) : ''
++  const mode = draft?.mode ?? savedMode
++  const targetDateTime = draft?.targetDateTime ?? savedDateTime
++  const mainWindows = quota
++    .filter(row => row.key === 'rate_limit.primary_window' || row.key === 'rate_limit.secondary_window')
++    .map(row => row.window?.seconds ?? 0)
++    .filter(seconds => seconds > 0)
++  const windowSeconds = mainWindows.length ? Math.min(...mainWindows) : state?.window_seconds
++  const title = t('usage_stats.credentials_warmup_button')
++  const status = warmups.loadError
++    ? t('usage_stats.credentials_warmup_load_failed')
++    : t(`usage_stats.credentials_warmup_${warmups.states ? (state?.status ?? 'off') : 'loading'}`)
++  const details = [status]
++  if (savedTarget) {
++    details.push(t('usage_stats.credentials_warmup_target_reset_at', { time: formatScheduleTime(savedTarget) }))
++    if (windowSeconds) {
++      details.push(t('usage_stats.credentials_warmup_target_start', { time: formatScheduleTime(savedTarget - windowSeconds) }))
++    }
++  }
++  if (state?.missed_reset_unix) {
++    details.push(t('usage_stats.credentials_warmup_target_missed', { time: formatScheduleTime(state.missed_reset_unix) }))
++  }
++  if (state?.next_check_unix) {
++    details.push(t('usage_stats.credentials_warmup_next_check', { time: formatScheduleTime(state.next_check_unix) }))
++  }
++  const needsAttention = warmups.loadError || !!state?.missed_reset_unix ||
++    state?.status === 'unconfirmed' || state?.status === 'account_changed' || state?.status === 'credential_unavailable'
++  const tone = needsAttention ? 'attention' : savedTarget ? 'scheduled' : state?.enabled ? 'active' : undefined
++
++  const targetMillis = mode === 'target' ? new Date(targetDateTime).getTime() : 0
++  const validTarget = targetMillis > Date.now() && targetMillis <= Date.UTC(9999, 11, 31, 23, 59, 59) &&
++    localDateTimeValue(targetMillis) === targetDateTime
++  const targetUnix = validTarget ? targetMillis / 1000 : 0
++  const plannedStart = windowSeconds && targetUnix ? formatScheduleTime(targetUnix - windowSeconds) : undefined
++  const changed = mode !== savedMode || (mode === 'target' && targetDateTime !== savedDateTime)
++
++  const openSettings = () => {
++    setError('')
++    setDraft(null)
++    setSettingsOpen(true)
++  }
+ 
+-  const save = async (next: boolean) => {
++  const save = async () => {
+     setSaving(true)
+     setError('')
+     try {
+-      await warmups.setEnabled(authIndex, state?.revision ?? 0, next)
+-      setConfirmationOpen(false)
++      await warmups.saveSettings(authIndex, state?.revision ?? 0, mode !== 'off', targetUnix)
++      setSettingsOpen(false)
+     } catch (caught) {
+       setError(accountActionError(caught, t('usage_stats.credentials_warmup_save_failed')))
+     } finally {
+@@ -93,39 +148,62 @@ export function QuotaWarmupControl({ authIndex, displayName, disabled, warmups }
+   }
+ 
+   return (
+-    <div className={styles.credentialQuotaAction}>
+-      <Button
+-        type="button"
+-        size="sm"
+-        variant="ghost"
+-        disabled={saving || !warmups.states || (!enabled && disabled)}
+-        onClick={() => {
+-          if (enabled) void save(false)
+-          else { setError(''); setConfirmationOpen(true) }
+-        }}
+-      >
+-        {t(enabled ? 'usage_stats.credentials_warmup_stop' : 'usage_stats.credentials_warmup_button')}
+-      </Button>
+-      {status && <span role="status" title={nextCheckText}>{status}</span>}
+-      {!warmups.states && warmups.loadError && <span role="status">{t('usage_stats.credentials_warmup_load_failed')}</span>}
+-      {error && !confirmationOpen && <span role="alert">{error}</span>}
++    <>
++      <QuotaAutomationButton label={title} details={details} tone={tone} onClick={openSettings}>
++        <IconTimer size={16} aria-hidden="true" />
++      </QuotaAutomationButton>
+       <Modal
+-        open={confirmationOpen}
+-        title={t('usage_stats.credentials_warmup_button')}
+-        onClose={() => setConfirmationOpen(false)}
++        open={settingsOpen}
++        title={title}
++        onClose={() => setSettingsOpen(false)}
+         closeDisabled={saving}
+         footer={(
+           <>
+-            <Button variant="secondary" disabled={saving} onClick={() => setConfirmationOpen(false)}>{t('common.cancel')}</Button>
+-            <Button loading={saving} disabled={disabled || enabled} onClick={() => void save(true)}>
+-              {t('usage_stats.credentials_warmup_enable')}
++            <Button variant="secondary" disabled={saving} onClick={() => setSettingsOpen(false)}>{t('common.cancel')}</Button>
++            <Button
++              loading={saving}
++              disabled={!warmups.states || !changed || (mode !== 'off' && disabled) || (mode === 'target' && !validTarget)}
++              onClick={() => void save()}
++            >
++              {t('common.save')}
+             </Button>
+           </>
+         )}
+       >
+-        <p>{t('usage_stats.credentials_warmup_confirm', { name: displayName })}</p>
+-        {error && <p role="alert">{error}</p>}
++        <div className={styles.quotaAutomationSettings}>
++          <p role="status">{details.join(' · ')}</p>
++          <p>{t('usage_stats.credentials_warmup_confirm', { name: displayName })}</p>
++          <label className={`form-group ${styles.quotaAutomationField}`}>
++            {t('usage_stats.credentials_warmup_mode')}
++            <select
++              className="input"
++              value={mode}
++              disabled={saving || !warmups.states}
++              onChange={event => setDraft({ mode: event.target.value as WarmupMode, targetDateTime })}
++            >
++              <option value="off">{t('usage_stats.credentials_warmup_off')}</option>
++              <option value="automatic" disabled={disabled}>{t('usage_stats.credentials_warmup_automatic')}</option>
++              <option value="target" disabled={disabled}>{t('usage_stats.credentials_warmup_target')}</option>
++            </select>
++          </label>
++          {mode === 'target' && (
++            <>
++              <Input
++                type="datetime-local"
++                label={t('usage_stats.credentials_warmup_target_time')}
++                hint={t('usage_stats.credentials_warmup_target_zone', { zone: browserTimeZone() })}
++                error={targetDateTime && !validTarget ? t('usage_stats.credentials_warmup_target_invalid') : undefined}
++                value={targetDateTime}
++                disabled={saving || disabled}
++                onChange={event => setDraft({ mode, targetDateTime: event.target.value })}
++              />
++              {plannedStart && changed && <p>{t('usage_stats.credentials_warmup_target_start', { time: plannedStart })}</p>}
++              <p>{t('usage_stats.credentials_warmup_target_help')}</p>
++            </>
++          )}
++          {error && <p role="alert">{error}</p>}
++        </div>
+       </Modal>
+-    </div>
++    </>
+   )
+ }
+diff --git a/web/src/components/usage/credentials/test/ClaudeQuotaResetAction.test.tsx b/web/src/components/usage/credentials/test/ClaudeQuotaResetAction.test.tsx
+index 18055f9..1e5e9ef 100644
+--- a/web/src/components/usage/credentials/test/ClaudeQuotaResetAction.test.tsx
++++ b/web/src/components/usage/credentials/test/ClaudeQuotaResetAction.test.tsx
+@@ -170,7 +170,7 @@ describe('Claude reset grants in the shared Keeper action', () => {
+     const readCodex = vi.spyOn(api, 'fetchUsageQuotaResetCredits').mockResolvedValue({ authIndex: 'claude', availableCount: 7, credits: [] })
+     const confirm = vi.fn(async () => undefined)
+     await renderSection(3, { provider, type }, confirm)
+-    const trigger = container.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')!
++    const trigger = container.querySelector<HTMLButtonElement>('[aria-label^="usage_stats.credentials_quota_reset_button:"]')!
+     expect(trigger.getAttribute('aria-label')).toContain(`"count":"${claude ? 3 : 7}"`)
+     await act(async () => trigger.click())
+     expect(readClaude).toHaveBeenCalledTimes(claude ? 1 : 0)
+diff --git a/web/src/components/usage/credentials/test/CredentialDetailTriggers.test.tsx b/web/src/components/usage/credentials/test/CredentialDetailTriggers.test.tsx
+index ad5ac2a..40801d8 100644
+--- a/web/src/components/usage/credentials/test/CredentialDetailTriggers.test.tsx
++++ b/web/src/components/usage/credentials/test/CredentialDetailTriggers.test.tsx
+@@ -106,11 +106,12 @@ describe('credential card detail triggers', () => {
+ 
+     if (authType === 1) {
+       const refresh = action(i18n.t('usage_stats.credentials_refresh_single', { name: identity.displayName }))
+-      const autoReset = Array.from(card.querySelectorAll('button')).find((button) =>
+-        button.textContent === i18n.t('usage_stats.credentials_auto_reset_button'))
+       const footer = card.lastElementChild
+-      expect(autoReset).toBeDefined()
+-      expect(footer?.firstElementChild?.contains(autoReset!)).toBe(true)
++      const automation = Array.from(footer?.firstElementChild?.querySelectorAll('button') ?? [])
++      expect(automation).toHaveLength(2)
++      expect(automation[0].title).toContain(i18n.t('usage_stats.credentials_auto_reset_button'))
++      expect(automation[1].title).toContain(i18n.t('usage_stats.credentials_warmup_button'))
++      expect(automation.every(button => button.textContent === '')).toBe(true)
+       expect(footer?.lastElementChild?.contains(refresh)).toBe(true)
+ 
+       await act(async () => refresh.click())
+diff --git a/web/src/i18n/index.ts b/web/src/i18n/index.ts
+index d76b1a6..e56cb09 100644
+--- a/web/src/i18n/index.ts
++++ b/web/src/i18n/index.ts
+@@ -735,9 +735,22 @@ const resources = {
+         credentials_quota_reset_confirm: 'Reset',
+         credentials_auto_reset_button: 'Auto-reset once',
+         credentials_warmup_button: 'Quota warm-up',
+-        credentials_warmup_enable: 'Enable warm-up',
+-        credentials_warmup_stop: 'Stop warm-up',
+-        credentials_warmup_confirm: 'Keeper sends a small Codex request for {{name}} when its shortest quota window is idle. If the account has 5-hour and weekly limits, the 5-hour window sets the schedule. The request uses a small amount of quota and may run as soon as you enable this.',
++        credentials_auto_reset_off: 'Auto-reset is off',
++        credentials_auto_reset_loading: 'Loading auto-reset status',
++        credentials_warmup_off: 'Off',
++        credentials_warmup_loading: 'Loading warm-up status',
++        credentials_warmup_mode: 'Mode',
++        credentials_warmup_automatic: 'As soon as available',
++        credentials_warmup_target: 'Target the next reset',
++        credentials_warmup_target_time: 'Target reset date and time',
++        credentials_warmup_target_zone: 'Browser time zone · {{zone}}',
++        credentials_warmup_target_invalid: 'Enter a valid future date and time.',
++        credentials_warmup_target_reset_at: 'Target reset at {{time}}',
++        credentials_warmup_target_start: 'Planned warm-up at {{time}}',
++        credentials_warmup_target_waiting: 'Holding for the scheduled warm-up',
++        credentials_warmup_target_missed: 'Scheduled warm-up missed for the {{time}} reset. Automatic warm-up resumed.',
++        credentials_warmup_target_help: 'Keeper schedules the request one shortest quota window before your target. Earlier warm-ups can run if they finish before that start. Keeper checks every minute and resumes automatic warm-up after the attempt or if quota is unavailable at the scheduled start. Regular requests can start the timer first.',
++        credentials_warmup_confirm: 'Keeper sends a small Codex request for {{name}} to start the shortest idle quota window.',
+         credentials_warmup_scheduled: 'Warm-up enabled',
+         credentials_warmup_waiting: 'Waiting for quota window',
+         credentials_warmup_sent: 'Warm-up sent',
+@@ -1903,9 +1916,22 @@ const resources = {
+         credentials_quota_reset_confirm: '确认重置',
+         credentials_auto_reset_button: '自动重置一次',
+         credentials_warmup_button: '额度预热',
+-        credentials_warmup_enable: '启用预热',
+-        credentials_warmup_stop: '停止预热',
+-        credentials_warmup_confirm: '当 {{name}} 最短的额度周期空闲时，Keeper 会发送一个简短的 Codex 请求。如果账户同时有 5 小时和每周额度，以 5 小时周期为准。请求会消耗少量额度，也可能在启用后立即发送。',
++        credentials_auto_reset_off: '自动重置已关闭',
++        credentials_auto_reset_loading: '正在加载自动重置状态',
++        credentials_warmup_off: '关闭',
++        credentials_warmup_loading: '正在加载预热状态',
++        credentials_warmup_mode: '模式',
++        credentials_warmup_automatic: '有额度时立即预热',
++        credentials_warmup_target: '指定下次重置时间',
++        credentials_warmup_target_time: '目标重置日期和时间',
++        credentials_warmup_target_zone: '浏览器时区 · {{zone}}',
++        credentials_warmup_target_invalid: '请输入有效的未来日期和时间。',
++        credentials_warmup_target_reset_at: '目标重置时间为 {{time}}',
++        credentials_warmup_target_start: '计划预热时间为 {{time}}',
++        credentials_warmup_target_waiting: '等待预热计划开始',
++        credentials_warmup_target_missed: '错过了 {{time}} 的目标重置时间，已恢复自动预热。',
++        credentials_warmup_target_help: 'Keeper 会在目标时间前一个最短额度周期发送请求。能在计划开始前结束的周期可照常预热。Keeper 每分钟检查一次，尝试后或计划时间无可用额度时会恢复自动预热。常规请求也可能先启动额度计时。',
++        credentials_warmup_confirm: 'Keeper 会向 {{name}} 发送简短的 Codex 请求，以启动最短的空闲额度周期。',
+         credentials_warmup_scheduled: '预热已启用',
+         credentials_warmup_waiting: '等待额度周期',
+         credentials_warmup_sent: '预热请求已发送',
+@@ -3070,9 +3096,22 @@ const resources = {
+         credentials_quota_reset_confirm: '確認重置',
+         credentials_auto_reset_button: '自動重置一次',
+         credentials_warmup_button: '額度預熱',
+-        credentials_warmup_enable: '啟用預熱',
+-        credentials_warmup_stop: '停止預熱',
+-        credentials_warmup_confirm: '當 {{name}} 最短的額度週期閒置時，Keeper 會傳送一個簡短的 Codex 請求。如果帳戶同時有 5 小時和每週額度，以 5 小時週期為準。請求會消耗少量額度，也可能在啟用後立即傳送。',
++        credentials_auto_reset_off: '自動重置已關閉',
++        credentials_auto_reset_loading: '正在載入自動重置狀態',
++        credentials_warmup_off: '關閉',
++        credentials_warmup_loading: '正在載入預熱狀態',
++        credentials_warmup_mode: '模式',
++        credentials_warmup_automatic: '有額度時立即預熱',
++        credentials_warmup_target: '指定下次重置時間',
++        credentials_warmup_target_time: '目標重置日期和時間',
++        credentials_warmup_target_zone: '瀏覽器時區 · {{zone}}',
++        credentials_warmup_target_invalid: '請輸入有效的未來日期和時間。',
++        credentials_warmup_target_reset_at: '目標重置時間為 {{time}}',
++        credentials_warmup_target_start: '計畫預熱時間為 {{time}}',
++        credentials_warmup_target_waiting: '等待預熱計畫開始',
++        credentials_warmup_target_missed: '錯過了 {{time}} 的目標重置時間，已恢復自動預熱。',
++        credentials_warmup_target_help: 'Keeper 會在目標時間前一個最短額度週期傳送請求。能在計畫開始前結束的週期可照常預熱。Keeper 每分鐘檢查一次，嘗試後或計畫時間無可用額度時會恢復自動預熱。一般請求也可能先啟動額度計時。',
++        credentials_warmup_confirm: 'Keeper 會向 {{name}} 傳送簡短的 Codex 請求，以啟動最短的閒置額度週期。',
+         credentials_warmup_scheduled: '預熱已啟用',
+         credentials_warmup_waiting: '等待額度週期',
+         credentials_warmup_sent: '預熱請求已傳送',
